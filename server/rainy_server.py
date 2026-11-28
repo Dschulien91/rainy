@@ -108,7 +108,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.16"
+VERSION = "server-v2.17"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -631,6 +631,11 @@ def local_amount(fc, last, motion, km_per_px, sigma_km=LOCAL_PM_KM, power=1.0, c
 # (x0.87 -> x0.72 at +120) - both rejected. Not yet the target (Austria / CH x1.1): judge the shadow live first.
 ORO_H0, ORO_H1 = 400.0, 1200.0
 ORO = os.environ.get("ORO", "1") != "0"   # the shadow "oro" in the Europe instances (ORO=0: off)
+# SPROG=0: the simple optical-flow nowcast instead of pySTEPS S-PROG. Set for api-eu since server-v2.17 (28.11.2026):
+# the app no longer offers the "European" (plain OPERA) picture - the own picture (api-eun) leads at the gauges
+# (+120 CSI .44 vs .36, amount x1.26 vs x0.48) and the competitor benches score api-eun - so api-eu's rain forecast
+# is only a cheap reference; api-eu stays for sunny Europe, MeteoAlarm warnings and the shared measurements.
+SPROG = os.environ.get("SPROG", "1") != "0"
 ORO_W, ORO_TAU, ORO_LEE = 30, 240.0, None   # the variant chosen in tune_oro.py (numbers above)
 
 
@@ -1149,7 +1154,7 @@ class Region:
             return len(new)
         fc = adv = None
         motion, pure, pure_small = {}, None, None
-        if HAVE_PYSTEPS and self.SPROG_DOWN:
+        if HAVE_PYSTEPS and self.SPROG_DOWN and SPROG:
             with self.lock:
                 near = lambda dt, tol: next((self.obs[t] for t in sorted(self.obs, key=lambda t: abs(last_t - dt - t))
                                              if abs(last_t - dt - t) <= tol), None)
@@ -2695,7 +2700,7 @@ def main_eu():
     if eu.gadj is not None:  # GAUGE_ADJUST=1: the network factors, every 10 minutes (gauge_adjust.py)
         threading.Thread(target=eu.gadj.loop, daemon=True).start()
     threading.Thread(target=memory_loop, daemon=True).start()
-    log(f"nowcast: {'pySTEPS S-PROG' if HAVE_PYSTEPS else 'simple (pySTEPS not installed)'}, Europe grid {EU_KM} km"
+    log(f"nowcast: {'pySTEPS S-PROG' if HAVE_PYSTEPS and SPROG else 'simple'}, Europe grid {EU_KM} km"
         f"{', national layers: ' + ', '.join(l.name for l in eu.layers) if EU_NATIONAL else ''}")
     log(f"rainy {VERSION} ({INSTANCE} instance, eu edition) on http://0.0.0.0:{PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

@@ -561,7 +561,7 @@
 "use strict";
 // v1.52: a radar that is out is hatched like every other area without radar (user 24.11.2026; the variants of
 // v1.51 are gone - the server keeps /api/radar/mask?kind=outage)
-const VERSION = "v1.65";
+const VERSION = "v1.66";
 // ---------- Language ----------
 // Texts live in lang/<code>.js (window.I18N[code]); German is the reference and the fallback for missing keys.
 // Adding a language: new file lang/<code>.js + its <script> tag above + its code in SUPPORTED.
@@ -778,15 +778,18 @@ const imgFrames = new Map();
 // sat = "clouds" (our cloud layer + sun tint) | "photo" (EUMETSAT satellite photo); theme = "auto" | "light" | "dark";
 // rain = "mix" (DWD in Germany, OPERA elsewhere) | "eu" (EUMETNET OPERA everywhere, for comparison);
 // fc = "own" (our own forecast on DWD's radar, the default since v1.28: better than DWD's at the gauges from +30 min
-// every day, user decision 20.11.2026) | "dwd" (DWD's 2 h radar forecast). fcPick: chosen in the settings - before
-// v1.28 every saved style held fc "dwd", so only an explicit pick keeps DWD.
+// every day, user decision 20.11.2026; the only one since v1.66) | "dwd" (DWD's 2 h radar forecast, ?fc=dwd only).
 const DESIGN_KEYS = ["bright", "plain", "liberty", "fiord", "gray", "vintage", "earth", "night"]; // the default first (v1.41)
 const MAP_STYLE = (() => {
   let st = {};
   try { st = JSON.parse(localStorage.getItem("rainy.style")) || {}; } catch {}
   return { sat: st.sat === "photo" ? "photo" : "clouds", theme: ["light", "dark", "auto"].includes(st.theme) ? st.theme : "dark", // dark by default (07.11.)
-    rain: st.rain === "eu" ? "eu" : "mix", area: ["de", "na"].includes(st.area) ? st.area : "eu", eusrc: st.eusrc === "opera" ? "opera" : "nat" /* own Europe picture by default (user, 14.11.2026) */, render: st.render === "img" ? "img" : "gl", // WebGL by default (10.11.); pictures without WebGL
-    fc: (new URLSearchParams(location.search).get("fc") || (st.fcPick ? st.fc : "own")) === "dwd" ? "dwd" : "own", fcPick: st.fcPick === true,
+    rain: st.rain === "eu" ? "eu" : "mix", area: ["de", "na"].includes(st.area) ? st.area : "eu", // v1.66: forecast, Europe radar and rendering are fixed - own forecast, own Europe picture, WebGL (pictures
+    // only without WebGL); the settings no longer offer them (user, 28.11.2026: measured ahead everywhere), saved
+    // picks are ignored and ?fc=dwd / ?eusrc=opera / ?render=img still switch for comparisons
+    eusrc: new URLSearchParams(location.search).get("eusrc") === "opera" ? "opera" : "nat",
+    render: new URLSearchParams(location.search).get("render") === "img" ? "img" : "gl",
+    fc: new URLSearchParams(location.search).get("fc") === "dwd" ? "dwd" : "own", fcPick: false,
     // v1.39: "Klassisch" (calmer, grey water) is rainy's default (user, 21.11.2026); only a design picked in the
     // settings (designPick) keeps another - before, every saved style held "plain" whether chosen or not.
     design: st.designPick === true && DESIGN_KEYS.includes(st.design) ? st.design : "bright", designPick: st.designPick === true,
@@ -4270,9 +4273,6 @@ function showSettings() {
     API_BASE ? row(t("settings.warn"), seg("warn", [["off", t("settings.warnOff")], ["on", t("settings.warnOn")]])) : "",
     DE_ONLY ? "" : row(t("settings.rain"), seg("rain", [["mix", t("settings.rainMix")], ["eu", t("settings.rainEu")]])),
     DE_ONLY && API_BASE ? row(t("settings.area"), seg("area", [["de", t("settings.areaDe")], ["eu", t("settings.areaEu") + BETA_MARK], ["na", t("settings.areaNa") + BETA_MARK]])) : "",
-    EU_AREA && !NA_AREA && API_BASE ? row(t("settings.euSource"), seg("eusrc", [["opera", t("settings.euSourceOpera")], ["nat", t("settings.euSourceNat") + BETA_MARK]])) : "",
-    API_BASE && GL_OK ? row(t("settings.render"), seg("render", [["img", t("settings.renderImg")], ["gl", t("settings.renderGl") + BETA_MARK]])) : "",
-    DE_ONLY && API_BASE && !EU_AREA ? row(t("settings.forecast"), seg("fc", [["dwd", t("settings.fcDwd")], ["own", t("settings.fcOwn") + BETA_MARK]])) : "",
   ].join("");
   if (settingsPage === "advanced" && !advanced) settingsPage = "main";
   let body;
