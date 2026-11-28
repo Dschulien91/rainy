@@ -87,6 +87,7 @@ import areas
 import auth
 import bench_inca
 import clouds
+import de_share
 import fcverify
 import gauges
 import monitor
@@ -108,7 +109,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.17"
+VERSION = "server-v2.18"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -977,6 +978,11 @@ class OwnNowcast:
                 de.fc_shadow = {"model": model, "pure": grids, "dwdnew": dwd_new, "cells": cells, "sprog0": sprog0}
         self.done = ref
         log(f"[{datetime.now():%H:%M:%S}] own nowcast: run {datetime.fromtimestamp(ref / 1000, timezone.utc):%H:%M}Z in {time.time() - started:.0f}s")
+        if DE_SHARE is not None:  # Germany inside the own Europe picture (de_share.py, server-v2.18)
+            try:
+                DE_SHARE.write(ref)
+            except Exception as e:
+                log(f"Germany export for the Europe picture failed: {e}")
 
     def _dwd_new_cells(self, ref):
         with self.de.lock:
@@ -1266,6 +1272,9 @@ class Region:
             self.fc_raw = raw
             self.fc_cells = cells  # verification shadow "cells": with the model's new showers (served until 11.11.)
             self.fc_pure = pure_small  # S-PROG without advection blend and amount control: verification shadow "sprog0"
+        if getattr(self, "de_merge", None) is not None:  # own Europe picture: Germany from the Germany instance (de_share.py)
+            self.de_merge.apply(self, fc, last_t)
+        with self.lock:
             self.fc = {last_t + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(fc)}
             self.ref = last_t
         self.after_forecast()
@@ -1681,6 +1690,12 @@ class EuropeNational(EuropeOpera):
         self.partial = set()  # steps composed without OPERA (replaced when OPERA's image comes)
         self.partial_warned = 0.0
         self.backfilled = set()  # (shadow layer, step) whose late image was added to the natobs file
+        # server-v2.18: Germany (+ 20 km, fading over 40 km) from the Germany instance's pictures and served forecast -
+        # better at the DWD gauges than this composite (de_share.py); DE_MERGE=0 switches it off
+        vdir = os.environ.get("VERIFY_LOG_DIR", ".")  # api-eun's is <volume>/eun: the export sits at the volume root
+        self.de_merge = (de_share.Merge(os.path.dirname(vdir.rstrip("/\\")) if os.path.basename(vdir.rstrip("/\\")) == "eun" else vdir,
+                                        log, self.CELL)
+                         if os.environ.get("DE_MERGE", "1") != "0" else None)
 
     def list_times(self):
         try:
@@ -2421,6 +2436,9 @@ fcverify.TAG = VERSION
 GRID_VERIFY = fcverify.GridVerify(DE, log)
 EU_VERIFY = fcverify.RegionVerify(REGIONS["eu"], log) if EDITION == "eu" else None
 OWN = OwnNowcast(DE)
+# Germany instance: its pictures + served forecast for the own Europe picture (de_share.py; DE_SHARE=0 switches it off)
+DE_SHARE = (de_share.Export(DE, os.environ.get("VERIFY_LOG_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_log")), log)
+            if EDITION == "de" and os.environ.get("DE_SHARE", "1") != "0" else None)
 # Germany edition: sunshine from DWD satellite data (sunny_de.py) behind the same cloud API and tiles as the full
 # edition's EUMETSAT clouds, so the app's sunny mode is the same code for both
 # Europe test instance: the same sunny for all of Europe (sunny_de.EUROPE: 4 km grid, ICON-EU, files eusun*)
