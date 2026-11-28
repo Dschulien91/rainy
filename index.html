@@ -561,7 +561,7 @@
 "use strict";
 // v1.52: a radar that is out is hatched like every other area without radar (user 24.11.2026; the variants of
 // v1.51 are gone - the server keeps /api/radar/mask?kind=outage)
-const VERSION = "v1.66";
+const VERSION = "v1.67";
 // ---------- Language ----------
 // Texts live in lang/<code>.js (window.I18N[code]); German is the reference and the fallback for missing keys.
 // Adding a language: new file lang/<code>.js + its <script> tag above + its code in SUPPORTED.
@@ -817,8 +817,26 @@ const DE_ONLY = EDITION === "de";
 // Official warnings, DWD thunderstorm areas and lightning (settings "Warnungen & Blitze"): hidden unless switched on.
 // The server keeps collecting the warnings to check our own forecast against them (server/warn_check.py).
 const WARN_ON = MAP_STYLE.warn === "on";
-const NA_AREA = DE_ONLY && (new URLSearchParams(location.search).get("area") || MAP_STYLE.area) === "na";
-const EU_AREA = DE_ONLY && ((new URLSearchParams(location.search).get("area") || MAP_STYLE.area) === "eu" || NA_AREA);
+// v1.67: the area follows the map (user, 28.11.2026: "wieso muss man die Region auswählen?") - Europe or North America
+// by the place and the map centre; panning across the Atlantic (or a place over there) reloads the app in the other
+// area with the same view and place (switchArea). The settings no longer offer it; ?area=de|eu|na still forces one
+// (de = the DWD-only Germany edition, for comparisons).
+const AREA_PARAM = ((q) => (["de", "eu", "na"].includes(q) ? q : null))(new URLSearchParams(location.search).get("area"));
+const areaAt = (lon) => (lon < -40 ? "na" : "eu");
+const AREA_SWITCH = (() => { // the view and place handed over by switchArea (this tab, the one reload only)
+  try {
+    const s = JSON.parse(sessionStorage.getItem("rainy.areaSwitch"));
+    sessionStorage.removeItem("rainy.areaSwitch");
+    return s && (s.area === "eu" || s.area === "na") ? s : null;
+  } catch { return null; }
+})();
+const AREA = AREA_PARAM || (AREA_SWITCH && AREA_SWITCH.area) || (() => {
+  try { const l = JSON.parse(localStorage.getItem("rainy.last")); if (l && isFinite(l.lon)) return areaAt(l.lon); } catch {}
+  return "eu";
+})();
+const AREA_AUTO = DE_ONLY && !AREA_PARAM;
+const NA_AREA = DE_ONLY && AREA === "na";
+const EU_AREA = DE_ONLY && (AREA === "eu" || NA_AREA);
 if (NA_AREA) Object.assign(FALLBACK, { lat: 40.7128, lon: -74.006, name: "New York" });
 // the chart canvas sizes itself on window resize only; the wide layout changes its box without one
 window.addEventListener("load", () => setTimeout(() => window.dispatchEvent(new Event("resize")), 300));
@@ -875,7 +893,7 @@ const EUROPE = NA_AREA ? L.latLngBounds([[25, -124], [50, -67]]) : L.latLngBound
 const map = L.map("map", {
   zoomControl: false, attributionControl: false, fadeAnimation: false,
   minZoom: 3, maxZoom: 13, maxBoundsViscosity: 1,
-  maxBounds: NA_AREA ? [[12, -170], [75, -45]] : DE_ONLY ? [[27, -30], [72, 50]] : [[-85, -200], [85, 200]], // full edition: the Americas too
+  maxBounds: AREA_AUTO ? [[12, -170], [75, 50]] : NA_AREA ? [[12, -170], [75, -45]] : DE_ONLY ? [[27, -30], [72, 50]] : [[-85, -200], [85, 200]], // full edition: the Americas too
 })
   .setView([FALLBACK.lat, FALLBACK.lon], 10);
 // one step closer than "all of Europe": Germany with plenty of its neighbours is the widest useful view
@@ -4272,7 +4290,6 @@ function showSettings() {
   const advanced = [
     API_BASE ? row(t("settings.warn"), seg("warn", [["off", t("settings.warnOff")], ["on", t("settings.warnOn")]])) : "",
     DE_ONLY ? "" : row(t("settings.rain"), seg("rain", [["mix", t("settings.rainMix")], ["eu", t("settings.rainEu")]])),
-    DE_ONLY && API_BASE ? row(t("settings.area"), seg("area", [["de", t("settings.areaDe")], ["eu", t("settings.areaEu") + BETA_MARK], ["na", t("settings.areaNa") + BETA_MARK]])) : "",
   ].join("");
   if (settingsPage === "advanced" && !advanced) settingsPage = "main";
   let body;
@@ -4372,6 +4389,29 @@ try {
   if (r) setTimeout(() => { settingsPage = r.page || "main"; designMode = r.mode || null; showSettings(); }, 400);
 } catch {}
 map.on("click", () => document.getElementById("styleCard").classList.remove("show"));
+
+// The area follows the map (v1.67): the map centre crossing the Atlantic - by panning, a picked place or the own
+// position - reloads the app in the other area with the same view, and the place when it lies there. A margin
+// (-45 / -35 degrees) keeps a mid-Atlantic view from flipping back and forth. On only once the start is done.
+let areaWatch = false;
+function switchArea(area, view, place) {
+  if (!AREA_AUTO || area === AREA || switchArea.busy) return false;
+  switchArea.busy = true;
+  try {
+    sessionStorage.setItem("rainy.areaSwitch", JSON.stringify({ area, view, place }));
+    sessionStorage.setItem("rainy.reloadMode", state.mode);
+  } catch {}
+  location.reload();
+  return true;
+}
+map.on("moveend", () => setTimeout(() => { // after the move: goTo / locate have set the new place by then
+  if (!areaWatch || !AREA_AUTO) return;
+  const c = map.getCenter();
+  const target = AREA === "eu" && c.lng < -45 ? "na" : AREA === "na" && c.lng > -35 ? "eu" : null;
+  const loc = state.loc;
+  if (target) switchArea(target, { lat: c.lat, lon: c.lng, zoom: map.getZoom() },
+    loc && areaAt(loc.lon) === target ? { lat: loc.lat, lon: loc.lon, picked: !!state.picked } : null);
+}, 300));
 
 // Jump the map to a place and show its forecast.
 function goTo(loc, name) {
@@ -4801,12 +4841,25 @@ try {
     map.setView([GERMANY_VIEW.lat, GERMANY_VIEW.lon], GERMANY_VIEW.zoom, { animate: false });
     await setLocation({ lat: GERMANY_VIEW.lat, lon: GERMANY_VIEW.lon }, false, GERMANY_VIEW.name);
   }
-  if (cached && outsideRadar()) await showGermany();
+  if (AREA_SWITCH) { // arrived from the other area (switchArea): its place and view
+    const p = AREA_SWITCH.place;
+    if (p && isFinite(p.lat) && isFinite(p.lon)) {
+      if (p.picked) pickedMarker.setLatLng([p.lat, p.lon]).addTo(map);
+      await setLocation({ lat: p.lat, lon: p.lon }, !!p.picked);
+    }
+    const v = AREA_SWITCH.view;
+    if (v && isFinite(v.lat) && isFinite(v.lon)) map.setView([v.lat, v.lon], v.zoom || START_ZOOM, { animate: false });
+  } else if (cached && outsideRadar()) await showGermany();
   // first visit: radar of the map's area while the position is being looked up (ambientRain)
   if (!cached && !params.has("lat")) setTimeout(ambientRain, 0);
   let loc = await posP;
   if (!loc && !cached) loc = { lat: FALLBACK.lat, lon: FALLBACK.lon };
-  if (loc && (!cached || map.distance([loc.lat, loc.lon], [cached.lat, cached.lon]) > 1000)) {
+  // the own position (or a shared link's place) in the other area: open that area there (first visit in the USA ...)
+  if (loc && !AREA_SWITCH && AREA_AUTO && areaAt(loc.lon) !== AREA
+      && (!cached || map.distance([loc.lat, loc.lon], [cached.lat, cached.lon]) > 1000)
+      && switchArea(areaAt(loc.lon), { lat: loc.lat, lon: loc.lon, zoom: +params.get("zoom") || START_ZOOM },
+        { lat: loc.lat, lon: loc.lon, picked: false })) return;
+  if (loc && !AREA_SWITCH && (!cached || map.distance([loc.lat, loc.lon], [cached.lat, cached.lon]) > 1000)) {
     state.home = loc;
     youAreHere.setLatLng([loc.lat, loc.lon]);
     // v1.25: map and data at once - the place name is looked up meanwhile (before, the data only started after it)
@@ -4824,6 +4877,7 @@ try {
     }
   }
   if (state.mode === "sun") applyView();
+  areaWatch = true;
   setInterval(refreshAll, 5 * 60e3);
 })();
 </script>
