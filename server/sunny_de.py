@@ -140,6 +140,15 @@ TOL_PX = 3                     # ~9 km position tolerance
 # "kept" (how much small structure the map still shows), "corr" (how much of it is at the right place) and "best"
 # (the share of the moved structure worth keeping: what the "sharp" rows say about the blur)
 SMALL_SIG = 2.0
+# shadow "keep" (server-v2.22, 29.11.2026, for the same wish): replay 28.11. 07-16Z + 29.11. 07-11Z (replay_sun.py, plain
+# advection, 69 runs; score_sun.py small clouds): the real field keeps its small structure ("sharp" kept .97/.95/.95 at
+# +60/+90/+120) while the served blur shows .61/.55/.51 of it, and in broken cloud it turns too sunny (station bias
+# +.22/+.25/+.21; 7 days live +.06); single small clouds are at the right place for ~30 min only (corr .26 at +30, .11
+# at +60, .04 at +120). keep = (1 - KEEP_A) * shblur + KEEP_A * sharp (the blurred share keeps the local sun fraction,
+# KEEP_A of the moved small clouds stay visible): with 0.75 kept .77/.75/.73, station MAE .195/.225/.265 (served blur
+# .201/.230/.261), broken-cloud bias +.08, grid CSI .86/.78/.71 (.84/.77/.70). Judge live (with the model blend on top,
+# as served) after >= 5 daylight days: score_sun.py sat keep satadv sharp shblur pers --hours 120 --broken
+KEEP_A = 0.75
 SCORE_ELEV = 5.0               # daytime only
 MIN_PX = 300                   # fewer daytime pixels: no grid line
 SUNNY = 0.5                    # "sunny" = share >= 0.5
@@ -1191,7 +1200,7 @@ class SunnyDE:
         base_o = fill_nan(ko[1]) if ko is not None and ko[0] == ref else None  # low-sun shadow (low_f_shadow)
         lowf = f"lowf{int(round(10 * self.low_f_shadow)):02d}"
         out = {"sat": {}, "satold": {}, "sharp": {}, "kpers": {}, "pers": {}, "model": {}, "nwp": {}, "shblur": {},
-               "model90": {}, "satnwp": {}, "satadv": {}, "metfog": {}, lowf: {}, "satkp": {}}
+               "model90": {}, "satnwp": {}, "satadv": {}, "metfog": {}, lowf: {}, "satkp": {}, "keep": {}}
         disp = {}
         qm, skill = self._nwp_qm(ref, k1)  # the model's k -> the satellite's distribution at ref; weight factor
         for lead in FC_LEADS:
@@ -1266,6 +1275,13 @@ class SunnyDE:
                 # station bias -0.07). Here the SHARE is blurred instead: the local sun fraction stays as moved.
                 sh = out["sharp"][ts]
                 out["shblur"][ts] = np.where(np.isfinite(sh), cv2.GaussianBlur(fill_nan(sh), (0, 0), sig), np.nan).astype(np.float32)
+                # shadow "keep" (server-v2.22): the blurred share plus KEEP_A of the moved small clouds, the model blend
+                # on top as served (w / mq: the served blend's, still from above) - see KEEP_A
+                kp = np.where(np.isfinite(sh), (1 - KEEP_A) * out["shblur"][ts] + KEEP_A * sh, np.nan)
+                if SUNNY_NWP and w > 0 and mq is not None:
+                    okk = np.isfinite(mq) & np.isfinite(kp)
+                    kp = np.where(okk, (1 - w) * kp + w * share_from_k(mq, e, self.low_f), kp)
+                out["keep"][ts] = kp.astype(np.float32)
                 out["kpers"][ts] = share_from_k(k1, e, self.low_f)
                 if obs is not None:
                     out["pers"][ts] = obs.astype(np.float32)

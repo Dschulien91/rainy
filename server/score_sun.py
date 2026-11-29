@@ -40,7 +40,7 @@ hours = float(opt("--hours", 24))
 log_dir = opt("--dir", os.environ.get("VERIFY_LOG_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_log")))
 prefix = opt("--prefix", "")
 names = [a for i, a in enumerate(args) if not a.startswith("--") and (i == 0 or args[i - 1] not in ("--hours", "--dir", "--prefix", "--day"))] or ["sat", "pers"]
-since, until, span = (time.time() - hours * 3600) * 1000 if "--all" not in args else 0, float("inf"), f"last {hours:.0f} h"
+since, until, span = (time.time() - hours * 3600) * 1000 if "--all" not in args else 0, float("inf"), f"last {hours:.0f} h" if "--all" not in args else "all rows"
 if "--day" in args:  # one UTC day, by the time the forecast is for
     since = datetime.strptime(opt("--day", ""), "%Y%m%d").replace(tzinfo=timezone.utc).timestamp() * 1000
     until, span = since + 86400_000, opt("--day", "") + " UTC"

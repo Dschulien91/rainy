@@ -74,11 +74,12 @@ JOBS = [
      ["eun:score_inca.py"]),
     ("sunny Deutschland", ["score_sun.py", "sat", "pers", "kpers", "nwp"]),
     ("sunny Deutschland: Varianten im Test (sat = ausgeliefert mit Modell-Blend seit v1.84, satadv = reine Verschiebung)", ["score_sun.py", "sat", "satkp", "satadv", "lowf03", "kpers"]),
-    # server-v2.21 (29.11.2026, the user: small clouds vanish too fast): the "small clouds" table - kept / corr / best
-    ("sunny Deutschland: kleine Wolken (sat = ausgeliefert, sharp = nur verschoben, nie weichgezeichnet, shblur = Anteil statt Wolke weichgezeichnet; kept = wie viel kleine Wolken die Vorhersage noch zeigt, corr = wie viel davon am richtigen Ort, best = wie viel davon man behalten sollte)",
-     ["score_sun.py", "sat", "sharp", "shblur", "pers", "--broken"]),
+    # server-v2.21 (29.11.2026, the user: small clouds vanish too fast): the "small clouds" table - kept / corr / best;
+    # server-v2.22: the shadow "keep" (sunny_de.KEEP_A)
+    ("sunny Deutschland: kleine Wolken (sat = ausgeliefert, keep = Test seit v2.22: behält drei Viertel der kleinen Wolken, sharp = nur verschoben, nie weichgezeichnet, shblur = Anteil statt Wolke weichgezeichnet; kept = wie viel kleine Wolken die Vorhersage noch zeigt, corr = wie viel davon am richtigen Ort, best = wie viel davon man behalten sollte)",
+     ["score_sun.py", "sat", "keep", "sharp", "shblur", "pers", "--broken"]),
     ("sunny Europa", ["score_sun.py", "sat", "pers", "kpers", "nwp", "--prefix", "eu"]),
-    ("sunny Europa: Varianten im Test", ["score_sun.py", "sat", "sharp", "shblur", "satnwp", "lowf10", "metfog", "--prefix", "eu"]),
+    ("sunny Europa: Varianten im Test (keep = behält kleine Wolken, seit v2.22)", ["score_sun.py", "sat", "keep", "sharp", "shblur", "satnwp", "lowf10", "metfog", "--prefix", "eu"]),
     ("Sprünge auf der Zeitachse (was man beim Verschieben sieht)", ["score_jumps.py"]),
     # app v1.64 / server-v2.14: the weather models behind the 24 h / 3-day / 7-day strips at METAR stations
     ("Wettermodelle gegen Messwerte (24 Stunden, 3 Tage, 7 Tage; app = was die App zeigt; < = kleinster Temperaturfehler; POD = Regen erkannt, FAR = Fehlalarme)",
