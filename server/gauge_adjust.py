@@ -34,6 +34,20 @@ x0.84-0.88 / x0.91-0.94 / x1.5-1.7 in hours of 0.2-1 / 1-5 / > 5 mm (split by th
 x0.65 - the usual scatter of a 10 km mean against a point, both ways). Austria (x1.71 / x1.27), Spain / Portugal
 (x0.4-0.6) and Finland are off by a level in every class, not by intensity; a factor per intensity class (picture
 < 1 / >= 1 mm/h) made the picture too dry (x0.85) with lower CSI at 1 mm on the tuning days -> one factor.
+HEIGHT (server-v2.19, 29.11.2026): in Austria the picture misses rain the higher the gauge (OPERA sees the Alps from
+radars far away, its beams pass over the low clouds of mountain rain and snow): at the TAWES gauges 22.-29.11., own
+picture after the network factor, gauges with >= 0.1 mm/h: detected (picture >= 0.1) 88 % below 400 m, 66 % at
+700-1000 m, 56 % above 1500 m; amount x1.12 / x0.73 / x0.49. One factor per network cannot fix both. For the
+networks HEIGHT_NETS the factor is split by the terrain height at the gauge (host.terrain: the smoothed 4 km DEM):
+factors at the heights LEVELS (each gauge counted at its two neighbouring levels, linear), each shrunk to the
+network's factor with HPRIOR mm, never below the network's factor and never falling with the height (the beams only
+miss more higher up; a level factor below the network's came from light echo over dry valley gauges and cost the
+valleys their heavy rain), capped at MAX_HF; on the map the factor is interpolated linearly between the levels by the
+pixel's terrain height. Offline (check_gauge_adjust.py hmcountry --maxhf 5, 2-fold spatial split: learned on half of
+the gauges, scored on the other half; hourly sums, amount and CSI at 0.2 / 1 / 3 mm), 22.-29.11.: Austria x0.89
+.55/.40/.03 -> x1.07 .56/.46/.06, gauges above 1200 m x0.42 .43/.17 -> x0.78 .48/.36, below 700 m unchanged; the rain
+days 26.-29.11. alone x0.86 .67/.46/.03 -> x1.06 .69/.54/.06. Every variant without the floor (plain level factors,
+local kernels with or without the height) lost the valleys' 1 mm hours (.63 -> .42-.47 on 26.-29.11.).
 """
 import glob
 import os
@@ -59,6 +73,11 @@ EVERY_S = 600
 # Default "ch,iv" (19.11.2026, held-out 58 h): Switzerland raw x1.04 CSI 1/3 mm .63/.28 vs adjusted x0.88 .58/.16,
 # Veneto 3 mm .27 -> .08 with no amount gain - the factor cuts the heavy cores there. GAUGE_ADJUST_SKIP= (empty) = none.
 SKIP = {s.strip() for s in os.environ.get("GAUGE_ADJUST_SKIP", "ch,iv").split(",") if s.strip()}
+# the height split (module doc, HEIGHT): networks, levels (m), shrinkage (mm), cap; GAUGE_ADJUST_HEIGHT= (empty) = off
+HEIGHT_NETS = {s.strip() for s in os.environ.get("GAUGE_ADJUST_HEIGHT", "at").split(",") if s.strip()}
+LEVELS = np.array([400.0, 900.0, 1400.0, 1900.0])
+HPRIOR = 3.0
+MAX_HF = 5.0
 MS10 = 600_000
 # no single gauge may carry more than SHARE_MAX of its network's gauge sum - a safety net behind the plausibility
 # check (server-v1.79, 20.11.2026: en:1552 with a faulty 1742 mm was 97 % of England's sum -> x3.0 for 12 h; with
@@ -90,6 +109,25 @@ def network_factors(gs, rs, groups, seen):
     return fac, factors
 
 
+def level_weights(h):
+    """(len(h), len(LEVELS)): heights h (m) linearly onto LEVELS (clamped at both ends)."""
+    h = np.clip(np.asarray(h, np.float64), LEVELS[0], LEVELS[-1])
+    i = np.clip(np.searchsorted(LEVELS, h) - 1, 0, len(LEVELS) - 2)
+    f = (h - LEVELS[i]) / (LEVELS[i + 1] - LEVELS[i])
+    w = np.zeros((len(h), len(LEVELS)))
+    w[np.arange(len(h)), i] = 1 - f
+    w[np.arange(len(h)), i + 1] = f
+    return w
+
+
+def height_factors(gs, rs, heights, net_factor):
+    """One network's factors at LEVELS (module doc, HEIGHT); gs / rs: its gauges' gauge / picture sums (mm)."""
+    w = level_weights(heights)
+    f = (w.T @ gs + HPRIOR * net_factor) / (w.T @ rs + HPRIOR)
+    f = np.maximum(np.clip(f, MIN_F, MAX_HF), min(net_factor, MAX_HF))
+    return np.maximum.accumulate(f)
+
+
 class GaugeAdjust:
     def __init__(self, host, key, log):
         """host: the Europe region (grid, to_pixels, gauges()); key: the natobs field of this picture ("opera" for
@@ -97,7 +135,9 @@ class GaugeAdjust:
         self.host, self.key, self.log = host, key, log
         self.lock = threading.Lock()
         self.pic = {}           # 10-min time -> picture at the gauges before the adjustment (float16)
-        self.field = None       # factor on the coarse grid (float32), None = not yet / all 1
+        self.field = None       # log factor per height level on the coarse grid (float32), None = not yet / all 1
+        self.split = {}         # network -> its factors at LEVELS (HEIGHT_NETS; for the log)
+        self.heights = None     # terrain height (m) at every gauge (HEIGHT)
         self.factors = {}       # network -> factor (for the log / health)
         self.st = None
         self.logged = 0.0
@@ -113,6 +153,13 @@ class GaugeAdjust:
             self.st = st
             self.groups = np.array([group(s) for s in st])
             self.use = np.array([s[0] not in SKIP and group(s) not in SKIP for s in st])
+            if HEIGHT_NETS and getattr(self.host, "ORO_DEM", None):
+                try:  # the terrain at the gauge pixel, the same the map's pixels get (module doc, HEIGHT)
+                    col, row, inside = px
+                    h = self.host.terrain((self.host.NY, self.host.NX))
+                    self.heights = np.where(inside, h[np.clip(row, 0, self.host.NY - 1), np.clip(col, 0, self.host.NX - 1)], 0.0)
+                except Exception as e:
+                    self.log(f"gauge adjust: no terrain for the height split ({e})")
         return self.host.gauge_px
 
     def _backfill(self):
@@ -178,25 +225,42 @@ class GaugeAdjust:
         rs = np.where(wet, R / 6, 0).sum(0)
         seen = ok.any(0) & self.use
         fac, factors = network_factors(gs, rs, self.groups, seen)
+        # per height level (HEIGHT): every gauge carries its network's factor at that level (the network factor where
+        # the network is not split); a single level when no network is split
+        lev = np.repeat(fac[:, None], len(LEVELS), 1)
+        split = {}
+        if self.heights is not None:
+            for g in sorted(HEIGHT_NETS & set(factors)):
+                m = seen & (self.groups == g)
+                fl = height_factors(gs[m].astype(np.float64), rs[m].astype(np.float64), self.heights[m], factors[g][0])
+                lev[self.groups == g] = fl
+                split[g] = [round(float(x), 2) for x in fl]
+        if not split:
+            lev = lev[:, :1]
         # the field: log factors of the gauges, spread and faded to 1 where there are few
         col, row, inside = self.host.gauge_px
         c = max(1, int(round(CELL_KM / self.host.KM_PER_PX)))
         cy, cx = -(-self.host.NY // c), -(-self.host.NX // c)
-        num = np.zeros((cy, cx), np.float32)
-        den = np.zeros((cy, cx), np.float32)
         k = np.flatnonzero(seen & inside)
-        np.add.at(num, (row[k] // c, col[k] // c), np.log(fac[k]))
-        np.add.at(den, (row[k] // c, col[k] // c), 1.0)
         sig = FIELD_KM / (c * self.host.KM_PER_PX)
-        num = cv2.GaussianBlur(num, (0, 0), sig, borderType=cv2.BORDER_CONSTANT)
+        den = np.zeros((cy, cx), np.float32)
+        np.add.at(den, (row[k] // c, col[k] // c), 1.0)
         den = cv2.GaussianBlur(den, (0, 0), sig, borderType=cv2.BORDER_CONSTANT)
-        field = np.exp(num / (den + FIELD_D0)).astype(np.float32)
+        field = []
+        for j in range(lev.shape[1]):
+            num = np.zeros((cy, cx), np.float32)
+            np.add.at(num, (row[k] // c, col[k] // c), np.log(lev[k, j]).astype(np.float32))
+            num = cv2.GaussianBlur(num, (0, 0), sig, borderType=cv2.BORDER_CONSTANT)
+            field.append(num / (den + FIELD_D0))
+        field = np.stack(field).astype(np.float32)
         with self.lock:
-            self.field, self.factors, self.cell = field, factors, c
+            self.field, self.factors, self.cell, self.split = field, factors, c, split
         if time.time() - self.logged > 3600:
             self.logged = time.time()
             top = sorted(factors.items(), key=lambda x: -x[1][2])[:16]
-            self.log("gauge adjust (" + self.key + "): " + ", ".join(f"{g} x{f[0]}" for g, f in top))
+            self.log("gauge adjust (" + self.key + "): " + ", ".join(f"{g} x{f[0]}" for g, f in top)
+                     + "".join(f"; {g} at " + "/".join(f"{x:.0f}" for x in LEVELS) + " m x" + "/".join(map(str, v))
+                               for g, v in split.items()))
             if rejected:
                 bad = sorted(rejected.items(), key=lambda x: -x[1])
                 self.log(f"gauge adjust ({self.key}): implausible values dropped at {len(bad)} gauges: "
@@ -223,5 +287,10 @@ class GaugeAdjust:
         if field is None:
             return rate
         ny, nx = rate.shape
-        f = cv2.resize(field, (field.shape[1] * c, field.shape[0] * c), interpolation=cv2.INTER_LINEAR)[:ny, :nx]
-        return np.where(rate > 0, rate * f, rate).astype(np.float32)
+        up = lambda a: cv2.resize(a, (a.shape[1] * c, a.shape[0] * c), interpolation=cv2.INTER_LINEAR)[:ny, :nx]
+        lf = up(field[0])
+        if len(field) > 1:  # HEIGHT: linear between the levels by the pixel's terrain height
+            h = self.host.terrain((ny, nx))
+            for j in range(len(field) - 1):
+                lf += (up(field[j + 1]) - up(field[j])) * np.clip((h - LEVELS[j]) / (LEVELS[j + 1] - LEVELS[j]), 0.0, 1.0)
+        return np.where(rate > 0, rate * np.exp(lf), rate).astype(np.float32)

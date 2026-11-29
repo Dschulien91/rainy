@@ -109,7 +109,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.18"
+VERSION = "server-v2.19"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -638,6 +638,14 @@ ORO = os.environ.get("ORO", "1") != "0"   # the shadow "oro" in the Europe insta
 # is only a cheap reference; api-eu stays for sunny Europe, MeteoAlarm warnings and the shared measurements.
 SPROG = os.environ.get("SPROG", "1") != "0"
 ORO_W, ORO_TAU, ORO_LEE = 30, 240.0, None   # the variant chosen in tune_oro.py (numbers above)
+# SERVED in the own Europe picture since server-v2.19 (29.11.2026; ORO_SERVE=1, api-eun): at the gauges 22.-29.11.
+# (check_forecast_gauges.py, 997 runs, hourly sums CSI 0.2 / 1 mm, amount) Switzerland +120 own .59/.45 x1.19 -> oro
+# .62/.48 x0.95 (+90 .61/.45 -> .64/.46), Catalonia +120 .32/.22 -> .35/.26, Slovenia +.01, Czechia / Galicia /
+# Portugal / all SYNOP equal; cell by cell (whole domain, 2021 runs) equal or +0.01. NOT in Austria (ORO_SKIP): there
+# +120 .58/.40 x0.86 -> .57/.32 x0.75 - its rain moves (own beats persistence there by .10 at +120, in Switzerland
+# by .02). The forecast without it stays scored as the shadow "nooro" (same runs, same blend).
+ORO_SERVE = os.environ.get("ORO_SERVE", "0") == "1"
+ORO_SKIP = tuple(x.strip() for x in os.environ.get("ORO_SKIP", "at").split(",") if x.strip())  # gauge networks
 
 
 def oro_part(last, past, terrain, w=60, mask=True):
@@ -1015,6 +1023,12 @@ class Region:
     INFLOW_SHADOW = False   # the shadow "inflow" (inflow_forecast; EuropeOpera: True)
     _terrain = None
 
+    ORO_SERVE = False  # "oro" served instead of scored (EuropeNational with ORO_SERVE=1)
+
+    def oro_weight(self, shape):
+        """Where a served "oro" counts (1) and where the plain forecast stays (0); None = everywhere."""
+        return None
+
     def terrain(self, shape):
         """The terrain height (m) on the region's grid, smoothed ~6 km (from ORO_DEM, made by build_dem.py)."""
         if self._terrain is None or self._terrain.shape != tuple(shape):
@@ -1213,8 +1227,11 @@ class Region:
             cells = blend_new_cells(self.model, small, last_t, km_per_px=self.KM_PER_PX * d)  # changes `small` in place
             cells = {last_t + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(cells)}
         oro_small = oro = None
+        oro_name = "oro"
         if self.ORO_DEM and ORO and motion.get("velocity") is not None:
-            # shadow "oro" (19.11.2026): the stationary orographic part held in place (oro_forecast), at 1 / RAW_DOWN
+            # "oro" (19.11.2026): the stationary orographic part held in place (oro_forecast). A shadow at 1 / RAW_DOWN;
+            # served (ORO_SERVE, server-v2.19) it replaces the forecast where oro_weight() says so, and the forecast
+            # without it becomes the shadow "nooro"
             try:
                 t0 = time.time()
                 with self.lock:
@@ -1222,17 +1239,29 @@ class Region:
                 lastf = np.asarray(last, np.float32)
                 terr = self.terrain(lastf.shape)
                 part = oro_part(lastf, past, terr, w=ORO_W)
+                wo = None
+                if self.ORO_SERVE:
+                    wo = self.oro_weight(lastf.shape)
+                    wo = np.ones(lastf.shape, np.float32) if wo is None else wo
                 d = self.RAW_DOWN
                 oro_small = []
                 for i, g in enumerate(fc):
                     o = oro_forecast(g, (i + 1) * STEP_MS / 60_000, lastf, part, motion, terr, self.KM_PER_PX,
                                      tau=ORO_TAU, lee=ORO_LEE)
-                    oro_small.append(cv2.resize(o, (o.shape[1] // d, o.shape[0] // d),
+                    keep = o if wo is None else np.asarray(g, np.float32)  # the shadow: oro / the forecast without it
+                    oro_small.append(cv2.resize(keep, (keep.shape[1] // d, keep.shape[0] // d),
                                                 interpolation=cv2.INTER_AREA).astype(np.float16))
+                    if wo is not None:
+                        b = np.where(keep < 0, keep, wo * o + (1.0 - wo) * keep)
+                        b[(b >= 0) & (b < 0.05)] = 0
+                        fc[i] = b.astype(np.float16)
+                    del o, keep
+                if wo is not None:
+                    oro_name = "nooro"
                 del part, past, lastf
                 self.oro_s = round(time.time() - t0, 2)
             except Exception as e:
-                log(f"{self.name} oro shadow failed: {e}")
+                log(f"{self.name} oro {'(served)' if self.ORO_SERVE else 'shadow'} failed: {e}")
                 oro_small = None
         nwp = own0 = None
         pure = None  # S-PROG's own steps: not needed any more (frees the steps serve() replaces)
@@ -1248,7 +1277,7 @@ class Region:
                     if nwp:
                         fc = self.nwp.serve(fc, small, nwp, last_t)
                 del small
-                if oro_small is not None and nwp and NWP_SERVE:  # "oro" with the same blend, comparable to "own"
+                if oro_small is not None and nwp and NWP_SERVE:  # "oro" / "nooro" with the same blend, comparable to "own"
                     oro = self.nwp.blend_again(oro_small, last_t)
             except Exception as e:  # never lose the forecast: fc is only replaced once serve() has finished
                 log(f"{self.name} nwp shadow{' / serve' if NWP_SERVE else ''} failed: {e}")
@@ -1265,7 +1294,8 @@ class Region:
         oro_small = None
         with self.lock:
             self.fc_own0 = own0  # NWP_SERVE: verification shadow "own0" = the forecast without the blend, at 1 / RAW_DOWN
-            self.fc_oro = oro  # verification shadow "oro": the stationary orographic part held in place, at 1 / RAW_DOWN
+            self.fc_oro = oro  # verification shadow self.oro_name: "oro" (held in place) or, served, "nooro", at 1 / RAW_DOWN
+            self.oro_name = oro_name
             self.fc_inflow = inflow  # verification shadow "inflow": the coverage's inflow edge filled, at 1 / RAW_DOWN
             self.fc_adv = adv  # verification shadows ADV_SHADOWS / LA_SHADOWS, at 1 / RAW_DOWN
             self.fc_nwp = nwp  # verification shadow "nwp" (fcverify.RegionVerify), at 1 / RAW_DOWN
@@ -1328,6 +1358,41 @@ class EuropeOpera(Region):
     # (user, 13.11.2026: "mal war was da und manchmal nicht ... nur bis 'jetzt' was da" - three restarts while he
     # was looking). Same run -> same tile key, so the app does not notice. Older than 20 min: a cold start.
     STATE_DIR = os.path.join(os.environ.get("VERIFY_LOG_DIR", "."), "state") if EDITION == "eu" else None
+
+    _oro_w = None
+
+    def oro_weight(self, shape):
+        """1 everywhere except over the area of the gauge networks ORO_SKIP (Austria): the pixels whose nearest rain
+        gauge is one of theirs (and within 30 km of it) get 0, softened over ~5 km - a border without a map file,
+        which also splits where the neighbours' gauges begin."""
+        if not ORO_SKIP:
+            return None
+        if self._oro_w is None or self._oro_w.shape != tuple(shape):
+            import check_national_gauges as cng
+            from scipy.spatial import cKDTree
+            st, px = cng.stations(), self.gauges()
+            if not st or px is None:
+                raise RuntimeError("no gauge list yet")
+            col, row, ok = px
+            grp = np.array([f"sy-{s[1].split('-', 1)[0]}" if s[0] == "sy" else s[0] for s in st])
+            skip = np.isin(grp, list(ORO_SKIP) + [f"sy-{x}" for x in ORO_SKIP])
+            c = 2
+            cy, cx = -(-shape[0] // c), -(-shape[1] // c)
+            k = np.flatnonzero(ok)
+            m = k[skip[k]]
+            area = np.zeros((cy, cx), np.float32)
+            if len(m):
+                reach = 30.0 / (c * self.KM_PER_PX)
+                r0, r1 = max(0, int(row[m].min() / c - reach)), min(cy, int(row[m].max() / c + reach) + 1)
+                c0, c1 = max(0, int(col[m].min() / c - reach)), min(cx, int(col[m].max() / c + reach) + 1)
+                gy, gx = np.mgrid[r0:r1, c0:c1]
+                dist, j = cKDTree(np.c_[col[k] / c, row[k] / c]).query(np.c_[gx.ravel() + 0.5, gy.ravel() + 0.5])
+                area[r0:r1, c0:c1] = (skip[k][j] & (dist <= reach)).reshape(gy.shape)
+                area = cv2.GaussianBlur(area, (0, 0), 5.0 / (c * self.KM_PER_PX))
+            w = 1.0 - cv2.resize(area, (cx * c, cy * c), interpolation=cv2.INTER_LINEAR)[:shape[0], :shape[1]]
+            self._oro_w = np.clip(w, 0.0, 1.0).astype(np.float32)
+            log(f"{self.name}: oro served outside {','.join(ORO_SKIP)} ({int((self._oro_w < 0.5).sum())} pixels kept plain)")
+        return self._oro_w
 
     def save_state(self):
         d = self.STATE_DIR
@@ -1432,7 +1497,7 @@ class EuropeOpera(Region):
                 more = {name: [d.get(ref + m * 60_000) for m in cng.FC_LEADS]
                         for name, d in (("pure", getattr(self, "fc_pure", None)), ("cells", getattr(self, "fc_cells", None)),
                                         ("own0", getattr(self, "fc_own0", None)),  # own0: without the blend (NWP_SERVE)
-                                        ("oro", getattr(self, "fc_oro", None)),  # oro: stationary orographic part
+                                        (getattr(self, "oro_name", "oro"), getattr(self, "fc_oro", None)),  # oro / nooro
                                         ("inflow", getattr(self, "fc_inflow", None)),  # inflow: coverage edge filled
                                         *(getattr(self, "fc_adv", None) or {}).items()) if d}  # hand-over shadows
             if ref % 600_000 or any(g is None for g in grids):  # the gauges report every 10 minutes
@@ -1680,6 +1745,7 @@ class EuropeNational(EuropeOpera):
     # x1.79 -> 1.61, NL x0.53 -> 0.76 in the event, Wallonia 1.29 -> 1.14 on the quiet days, domain CSI unchanged.
     # Scored shadow "la50" (without the NWP blend: compare with own0).
     LA_SHADOWS = {"la50": 50.0}
+    ORO_SERVE = ORO_SERVE  # server-v2.19: "oro" served outside Austria (see ORO_SERVE above)
 
     def __init__(self):
         super().__init__()

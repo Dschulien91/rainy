@@ -59,6 +59,9 @@ JOBS = [
     ("Regen Europa, zellgenau", ["score_same.py", "own", "pers", "--log", "eugrid", "--strict"]),
     ("Regen Europa: Varianten im Test (oro = Bergregen bleibt stehen, cells = mit Modell-Schauern, sprog0 = ohne Mitführen des letzten Bildes)",
      ["score_same.py", "own", "oro", "cells", "sprog0", "--log", "eugrid"]),
+    # server-v2.19: the own picture serves "oro" outside Austria; "nooro" = its forecast without it (same runs, same blend)
+    ("Regen Europa, eigenes Bild (Standard in der App): ausgeliefert (own, seit v2.19 mit Bergregen außer in Österreich) gegen ohne Bergregen (nooro), zellgenau",
+     ["eun:score_same.py", "own", "nooro", "pers", "--log", "eugrid", "--strict"]),
     # NWP_SERVE (18.11.2026): own = served with the rapid-update model blend, own0 = without it, nwp = the 4 km reference
     ("Regen Europa: Modell-Blend (own = ausgeliefert mit Blend, own0 = ohne, nwp = 4-km-Referenz des Blends)",
      ["score_same.py", "own", "own0", "nwp", "--log", "eugrid"]),

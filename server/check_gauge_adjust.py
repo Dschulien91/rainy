@@ -9,7 +9,13 @@ per network: hourly sums (amount, CSI at 0.2 / 1 / 3 mm) and 10-minute pairs ("t
   docker run --rm -m 1g -e VERIFY_LOG_DIR=/app/verify_log -v deploy_verify-log:/app/verify_log:ro       -v /opt/rainy/server:/work:ro -w /app deploy-api-eu python /work/check_gauge_adjust.py       --since 2026111700 --until 2026111821 --inst opera|nat --groups at,ch,bw,de,si       --configs country:12:1.5:3:0.3:0.5:3[,k200:12:1.5:3:0.3:0.33:3,...] [--classes] [--excl de]
   config = variant:window h:lag h:prior mm:wet mm/h:min factor:max factor (variant "country", "kNNN" = kernel km;
   a trailing "s" splits the factor into picture < 1 mm/h and >= 1 mm/h - tested 18.11.: drier, worse CSI).
-Served settings (gauge_adjust.py): country:12:1.5:3:0.3:0.5:3.
+Served settings (gauge_adjust.py): country:12:1.5:3:0.3:0.8:3.
+Height (29.11.2026): variant "hcountry" = the network factor split by the terrain height at the gauge (the smoothed
+4 km DEM, as Region.terrain): factors at the heights --levels (m, linear in between, each gauge counted at its two
+neighbouring levels), each shrunk to the network's factor with --hprior mm; only for the networks --hnets (default
+at). "nk<km>": the gauges of the same network within a Gaussian of <km> (sums, shrunk to the network factor with
+--hprior mm); "hk<km>": the same with a second Gaussian in the height difference (--hsig m); "hfcountry": as
+hcountry, but no level below the network factor; "hmcountry": also never falling with the height. --hbands also prints every group per gauge height band (< 700, 700-1200, >= 1200 m).
 """
 import sys, os, glob, json, time, calendar
 sys.path.insert(0, "/app")
@@ -26,6 +32,33 @@ VARIANTS = opt("--var", "country,k100,k200").split(",")
 KEY = opt("--inst", "nat")
 EXCL = set(opt("--excl", "").split(",")) - {""}
 ST = cng.stations(); n = len(ST)
+LEVELS = np.array([float(x) for x in opt("--levels", "400,900,1400,1900").split(",")])
+HPRIOR = float(opt("--hprior", 3))
+HNETS = set(opt("--hnets", "at").split(","))
+HSIG = float(opt("--hsig", 300))
+MAX_HF = float(opt("--maxhf", 0)) or None   # the height levels' own cap (default: the config's max factor)
+_KW = {}
+def _heights():
+    import cv2
+    from pyproj import Transformer
+    h = np.load("/app/dem_eu4km.npz")["h"].astype(np.float32)
+    h = cv2.GaussianBlur(cv2.resize(h, (h.shape[1] * 2, h.shape[0] * 2), interpolation=cv2.INTER_LINEAR), (0, 0), 3.0)
+    tr = Transformer.from_crs("EPSG:4326", "+proj=laea +lat_0=55.0 +lon_0=10.0 +x_0=1950000.0 +y_0=-2100000.0 "
+                              "+units=m +ellps=WGS84", always_xy=True)
+    x, y = tr.transform(np.array([s[3] for s in ST]), np.array([s[2] for s in ST]))
+    c = np.clip((np.asarray(x) / 2000).astype(int), 0, h.shape[1] - 1)
+    r = np.clip((-np.asarray(y) / 2000).astype(int), 0, h.shape[0] - 1)
+    return h[r, c]
+HG = _heights()
+def lev_w(h):
+    """(len(h), len(LEVELS)) linear interpolation weights of heights h onto LEVELS (clamped at both ends)."""
+    h = np.clip(np.asarray(h, np.float64), LEVELS[0], LEVELS[-1])
+    i = np.clip(np.searchsorted(LEVELS, h) - 1, 0, len(LEVELS) - 2)
+    f = (h - LEVELS[i]) / (LEVELS[i + 1] - LEVELS[i])
+    W = np.zeros((len(h), len(LEVELS)))
+    W[np.arange(len(h)), i] = 1 - f
+    W[np.arange(len(h)), i + 1] = f
+    return W
 def grp(s): return "sy-" + s[1].split("-", 1)[0] if s[0] == "sy" else s[0]
 G_ = np.array([grp(s) for s in ST])
 lat = np.radians([s[2] for s in ST]); lon = np.radians([s[3] for s in ST])
@@ -61,6 +94,39 @@ hours = np.arange(since, until, 3600_000, dtype=np.int64)
 SPLIT_LO, SPLIT_HI = 0.5, 2.0   # picture rates (mm/h) between which the light-echo factor hands over to the rain one
 def _field(v, gs, rs_, PRIOR, MIN_F, MAX_F, f):
     te, trn = np.flatnonzero(fold == f), np.flatnonzero((fold != f) & train_ok)
+    if v[:2] in ("nk", "hk"):  # local: same-network gauges within a kernel (km; hk: also by height), shrunk to the network factor
+        fn = np.ones(len(te))
+        for g in set(G_[te]):
+            a = trn[G_[trn] == g]; b = G_[te] == g
+            fn[b] = (gs[a].sum() + PRIOR) / (rs_[a].sum() + PRIOR)
+        out = fn.copy()
+        for g in set(G_[te]) & HNETS:
+            key = (v, f, g)
+            if key not in _KW:
+                b = np.flatnonzero(G_[te] == g); a = np.flatnonzero(G_[trn] == g)
+                w = np.exp(-0.5 * (D[f][np.ix_(b, a)] / float(v[2:])) ** 2)
+                if v[0] == "h":
+                    w *= np.exp(-0.5 * ((HG[te[b]][:, None] - HG[trn[a]][None]) / HSIG) ** 2)
+                _KW[key] = (b, a, w)
+            b, a, w = _KW[key]
+            out[b] = (w @ gs[trn[a]] + HPRIOR * fn[b]) / (w @ rs_[trn[a]] + HPRIOR)
+        return te, np.clip(out, MIN_F, MAX_F)
+    if v.startswith(("hcountry", "hfcountry", "hmcountry")):
+        out = np.ones(len(te))
+        for g in set(G_[te]):
+            a = trn[G_[trn] == g]; b = np.flatnonzero(G_[te] == g)
+            fn = (gs[a].sum() + PRIOR) / (rs_[a].sum() + PRIOR)
+            if g not in HNETS:
+                out[b] = fn
+                continue
+            W = lev_w(HG[a])
+            fl = np.clip((W.T @ gs[a] + HPRIOR * fn) / (W.T @ rs_[a] + HPRIOR), MIN_F, MAX_HF or MAX_F)
+            if v.startswith(("hf", "hm")):  # "hf": never below the network factor; "hm": also not falling with height
+                fl = np.maximum(fl, min(fn, MAX_F))
+                if v.startswith("hm"):
+                    fl = np.maximum.accumulate(fl)
+            out[b] = np.exp(lev_w(HG[te[b]]) @ np.log(fl))
+        return te, np.clip(out, MIN_F, max(MAX_F, MAX_HF or MAX_F))
     if v.startswith("country"):
         out = np.ones(len(te))
         for g in set(G_[te]):
@@ -127,10 +193,15 @@ for F in Fs:
         PHA[h] = np.nansum(PA[i + 1:i + 7] / 6, 0)
     ADJ.append((PA, PHA))
 gH, gT = G_[HP["k"]], G_[TP["k"]]
-for g in want + ["ALL"]:
+bands = [("", None)] + ([(" <700", (0, 700)), (" 7-12", (700, 1200)), (" >1200", (1200, 9e9))] if "--hbands" in A else [])
+for g, (bl, bb) in [(g, b) for g in want for b in bands] + [("ALL", ("", None))]:
     mh = (gH == g) if g != "ALL" else np.ones(len(gH), bool)
     mt = (gT == g) if g != "ALL" else np.ones(len(gT), bool)
+    if bb is not None:
+        mh = mh & (HG[HP["k"]] >= bb[0]) & (HG[HP["k"]] < bb[1])
+        mt = mt & (HG[TP["k"]] >= bb[0]) & (HG[TP["k"]] < bb[1])
     if mh.sum() == 0 or HP["g"][mh].sum() < 5: continue
+    g = g + bl
     row = [cell(HP["p"][mh], HP["g"][mh], TP["p"][mt], TP["g"][mt])]
     for PA, PHA in ADJ:
         row.append(cell(PHA[HP["h"][mh], HP["k"][mh]], HP["g"][mh], PA[TP["j"][mt], TP["k"][mt]], TP["g"][mt]))
