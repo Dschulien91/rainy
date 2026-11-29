@@ -140,6 +140,13 @@ TOL_PX = 3                     # ~9 km position tolerance
 # "kept" (how much small structure the map still shows), "corr" (how much of it is at the right place) and "best"
 # (the share of the moved structure worth keeping: what the "sharp" rows say about the blur)
 SMALL_SIG = 2.0
+# fractions skill score (server-v2.23, 29.11.2026): the 9 km-tolerant CSI rewards blur (section 5 of EVALUATION.md) and
+# kept the fix for "too sunny in broken cloud" undecided from 19.11. on (shblur better at every station truth, worse on
+# that CSI). Every grid row also holds "fss" = {window width: [sum (Pf - Po)^2, sum Pf^2 + Po^2]} of the sunny
+# fraction (share >= SUNNY) in square windows of FSS_N verification pixels (~8 / 20 / 42 km in Germany): a forecast
+# that loses the small clouds gets the local sunny fraction wrong and loses there, a slightly misplaced sharp one
+# does not lose twice. score_sun.py prints FSS = 1 - sum / sum per window.
+FSS_N = (3, 7, 15)
 # shadow "keep" (server-v2.22, 29.11.2026, for the same wish): replay 28.11. 07-16Z + 29.11. 07-11Z (replay_sun.py, plain
 # advection, 69 runs; score_sun.py small clouds): the real field keeps its small structure ("sharp" kept .97/.95/.95 at
 # +60/+90/+120) while the served blur shows .61/.55/.51 of it, and in broken cloud it turns too sunny (station bias
@@ -834,6 +841,17 @@ class SunVerify:
         v = cv2.GaussianBlur(np.where(mask, x, 0).astype(np.float32), (0, 0), SMALL_SIG)
         return np.where(mask & (w > 0.5), x - v / np.maximum(w, 1e-6), 0.0)
 
+    @staticmethod
+    def _fss(fc, obs, mask):
+        """FSS sums per window width (FSS_N): {n: [sum (Pf - Po)^2, sum Pf^2 + Po^2]} of the sunny fractions in mask."""
+        m, out = mask.astype(np.float32), {}
+        for n in FSS_N:
+            w = np.maximum(cv2.blur(m, (n, n)), 1e-6)
+            pf = (cv2.blur((fc & mask).astype(np.float32), (n, n)) / w)[mask]
+            po = (cv2.blur((obs & mask).astype(np.float32), (n, n)) / w)[mask]
+            out[str(n)] = [round(float(((pf - po) ** 2).sum()), 2), round(float((pf * pf + po * po).sum()), 2)]
+        return out
+
     def take(self, ref, variants):
         """Keep the leads of a new run: variants = {name: {valid ts: share grid}}."""
         if ref == self.done_ref or ref <= self.last_ref:
@@ -923,7 +941,8 @@ class SunVerify:
                           "fc": list(self._counts(g >= SUNNY, a >= SUNNY, mask)),
                           "bias": round(float(d.mean()), 4), "mae": round(float(np.abs(d).mean()), 4),
                           "ss": [round(float((sf * sf).sum()), 2), round(float((so * so).sum()), 2),
-                                 round(float((sf * so).sum()), 2)]})
+                                 round(float((sf * so).sum()), 2)],
+                          "fss": self._fss(g >= SUNNY, a >= SUNNY, mask)})
         newest = self.stations.newest() if self.stations else 0
         for key in self.spending:
             variant, r, lead = key

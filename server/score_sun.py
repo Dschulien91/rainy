@@ -22,6 +22,8 @@ duration SD_10): MAE of the sun share and the hit rate of "sunny or not".
   (small clouds, grid rows from server-v2.21 on: printed by itself - kept / corr / best of the structure below ~15 km,
    sunny_de.SMALL_SIG; compare sat with sharp: "best" of sharp = how much of the moved small clouds is still worth
    showing at that lead, "kept" of sat = how much the served forecast still shows)
+  (FSS, grid rows from server-v2.23 on: printed by itself - the map score that does not reward blur; judge the map on it,
+   not on the 9 km-tolerant CSI, see sunny_de.FSS_N)
 The last line is the analysis itself at the stations (variant "ana", lead 0): how well the newest satellite image
 says "sun or not" where a gauge measures it - no forecast can be better than that.
 """
@@ -95,6 +97,24 @@ if any("ss" in r for v in grid.values() for r in v.values()):  # small clouds (s
                     ff += r["ss"][0]; oo += r["ss"][1]; fo += r["ss"][2]; k += 1
             if k and ff > 0 and oo > 0:
                 print(f"  {n:8s} +{lead:3d}  {math.sqrt(ff / oo):.2f}  {fo / math.sqrt(ff * oo):+.2f}  {fo / ff:+.2f}  {k:6d}")
+fss_n = sorted({w for v in grid.values() for r in v.values() for w in r.get("fss", {})}, key=int)
+if fss_n:  # fractions skill score (sunny_de.FSS_N, server-v2.23)
+    print("map, fair to sharp forecasts: FSS of 'sunny' in windows of " + " / ".join(fss_n) +
+          " grid cells (~" + " / ".join(f"{int(w) * 2.8:.0f}" for w in fss_n) + " km in Germany; 1 = perfect)")
+    print("  variant   lead " + "".join(f"  w{w:<4s}" for w in fss_n) + " checks")
+    for n in load.names:
+        for lead in leads:
+            s = {w: [0.0, 0.0] for w in fss_n}
+            k = 0
+            for (_, l), v in grid.items():
+                r = v[n]
+                if l == lead and "fss" in r:
+                    k += 1
+                    for w, (a, b) in r["fss"].items():
+                        s[w][0] += a; s[w][1] += b
+            if k:
+                print(f"  {n:8s} +{lead:3d} " + "".join(f"  {1 - a / b:.3f}" if b > 0 else "      -" for a, b in s.values())
+                      + f" {k:6d}")
 st = load("sunstation")
 leads = sorted({lead for _, lead in st})
 print(f"stations: {len(st)} checks, {len({r for r, _ in st})} runs   (share vs DWD SD_10)")
