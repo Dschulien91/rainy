@@ -134,6 +134,12 @@ MODEL_START, MODEL_END, MODEL_END_W = 60, 120, 0.5   # satellite weight 1 until 
 LEADS = (10, 30, 60, 90, 120)
 VERIFY_DOWN = 1.5              # verification grid = sunny grid / 1.5 = ~2.8 km (the rain verification's ~3 km)
 TOL_PX = 3                     # ~9 km position tolerance
+# small clouds (29.11.2026, the user again: "small clouds vanish too fast in sunny - Schaefchenwolken can stay all
+# day"): every grid row also holds "ss" = [sum f^2, sum o^2, sum f*o] of the share's structure below ~15 km (the share
+# minus its blur with SMALL_SIG verification pixels, ~6 km in Germany) in forecast f and analysis o - score_sun.py:
+# "kept" (how much small structure the map still shows), "corr" (how much of it is at the right place) and "best"
+# (the share of the moved structure worth keeping: what the "sharp" rows say about the blur)
+SMALL_SIG = 2.0
 SCORE_ELEV = 5.0               # daytime only
 MIN_PX = 300                   # fewer daytime pixels: no grid line
 SUNNY = 0.5                    # "sunny" = share >= 0.5
@@ -812,6 +818,13 @@ class SunVerify:
         near_fc = cv2.dilate(fc.astype(np.uint8), k) > 0
         return int((fc & near_obs).sum()), int((obs & ~near_fc).sum()), int((fc & ~near_obs).sum())
 
+    @staticmethod
+    def _small(x, mask):
+        """The structure below ~15 km of a share field: x minus its SMALL_SIG blur inside mask (0 outside / at its edge)."""
+        w = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), SMALL_SIG)
+        v = cv2.GaussianBlur(np.where(mask, x, 0).astype(np.float32), (0, 0), SMALL_SIG)
+        return np.where(mask & (w > 0.5), x - v / np.maximum(w, 1e-6), 0.0)
+
     def take(self, ref, variants):
         """Keep the leads of a new run: variants = {name: {valid ts: share grid}}."""
         if ref == self.done_ref or ref <= self.last_ref:
@@ -895,10 +908,13 @@ class SunVerify:
             if n < MIN_PX:
                 continue
             d = g[mask] - a[mask]
+            sf, so = self._small(g, mask), self._small(a, mask)  # small clouds (SMALL_SIG)
             lines.append({"variant": variant, "ref": r, "lead": lead, "valid": valid, "v": monitor.TAG, "n": n,
                           "obs": int((a[mask] >= SUNNY).sum()), "fcn": int((g[mask] >= SUNNY).sum()),
                           "fc": list(self._counts(g >= SUNNY, a >= SUNNY, mask)),
-                          "bias": round(float(d.mean()), 4), "mae": round(float(np.abs(d).mean()), 4)})
+                          "bias": round(float(d.mean()), 4), "mae": round(float(np.abs(d).mean()), 4),
+                          "ss": [round(float((sf * sf).sum()), 2), round(float((so * so).sum()), 2),
+                                 round(float((sf * so).sum()), 2)]})
         newest = self.stations.newest() if self.stations else 0
         for key in self.spending:
             variant, r, lead = key

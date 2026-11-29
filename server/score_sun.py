@@ -19,11 +19,15 @@ duration SD_10): MAE of the sun share and the hit rate of "sunny or not".
   (low-sun clear beam factor, server-v1.79: python score_sun.py sat lowf03 pers --afternoon (Germany: 1 served, 0.3 the
    shadow) / sat lowf10 pers --prefix eu --morning (Europe: 0.3 served, 1 the shadow); see sunny_de.LOW_F)
   (--morning / --afternoon: only valid times before 10 / from 13 UTC - low sun in Germany in winter)
+  (small clouds, grid rows from server-v2.21 on: printed by itself - kept / corr / best of the structure below ~15 km,
+   sunny_de.SMALL_SIG; compare sat with sharp: "best" of sharp = how much of the moved small clouds is still worth
+   showing at that lead, "kept" of sat = how much the served forecast still shows)
 The last line is the analysis itself at the stations (variant "ana", lead 0): how well the newest satellite image
 says "sun or not" where a gauge measures it - no forecast can be better than that.
 """
 import glob
 import json
+import math
 import os
 import sys
 import time
@@ -76,6 +80,21 @@ for n in load.names:
                 fcn += r["fcn"]; obs += r["obs"]
         print(f"  {n:8s} +{lead:3d}  {h / max(h + m + f, 1):.2f}  {h / max(h + m, 1):.2f}  {f / max(h + f, 1):.2f}"
               f" {b / max(w, 1):+.2f}  {e / max(w, 1):.2f}   {fcn / max(obs, 1):.2f}")
+if any("ss" in r for v in grid.values() for r in v.values()):  # small clouds (sunny_de.SMALL_SIG, server-v2.21)
+    print("small clouds (structure below ~15 km on the grid; sums, so the broken-cloud hours count most):")
+    print("  kept = the forecast's amount / the analysis's at that time, corr = how much is at the right place,")
+    print("  best = the share of the forecast's small structure worth keeping (corr x amount ratio; 1 = all, 0 = none)")
+    print("  variant   lead   kept  corr  best  checks")
+    for n in load.names:
+        for lead in leads:
+            ff = oo = fo = 0.0
+            k = 0
+            for (_, l), v in grid.items():
+                r = v[n]
+                if l == lead and "ss" in r:
+                    ff += r["ss"][0]; oo += r["ss"][1]; fo += r["ss"][2]; k += 1
+            if k and ff > 0 and oo > 0:
+                print(f"  {n:8s} +{lead:3d}  {math.sqrt(ff / oo):.2f}  {fo / math.sqrt(ff * oo):+.2f}  {fo / ff:+.2f}  {k:6d}")
 st = load("sunstation")
 leads = sorted({lead for _, lead in st})
 print(f"stations: {len(st)} checks, {len({r for r, _ in st})} runs   (share vs DWD SD_10)")
