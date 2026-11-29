@@ -128,10 +128,17 @@ def _field(v, gs, rs_, PRIOR, MIN_F, MAX_F, f):
             out[b] = np.exp(lev_w(HG[te[b]]) @ np.log(fl))
         return te, np.clip(out, MIN_F, max(MAX_F, MAX_HF or MAX_F))
     if v.startswith("country"):
+        # "countryp<mm>" (29.11.2026, queue ga2): a factor above 1 only as far as the picture itself saw rain - the
+        # boost scaled by min(1, picture sum / <mm>) over the network's gauges (melting snow in heated gauges under
+        # a dry picture gave x3.0 that would triple the first real rain)
+        pmin = float(v[8:]) if v.startswith("countryp") else 0.0
         out = np.ones(len(te))
         for g in set(G_[te]):
             a = trn[G_[trn] == g]; b = G_[te] == g
-            out[b] = (gs[a].sum() + PRIOR) / (rs_[a].sum() + PRIOR)
+            fg = (gs[a].sum() + PRIOR) / (rs_[a].sum() + PRIOR)
+            if pmin > 0 and fg > 1:
+                fg = 1 + (min(fg, MAX_F) - 1) * min(1.0, rs_[a].sum() / pmin)
+            out[b] = fg
     else:
         w = np.exp(-0.5 * (D[f] / float(v[1:].rstrip("s"))) ** 2)
         out = (w @ gs[trn] + PRIOR) / (w @ rs_[trn] + PRIOR)

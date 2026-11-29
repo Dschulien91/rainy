@@ -147,7 +147,12 @@ def score_rain(hours):
     print("REGEN  (CSI / POD / FAR)")
     for th in ("nass", ">=1mm/h"):
         for k in ("rainy", "own", "model", "pure", "opera", "noblend", "persist"):
-            if not any(key[0] == k and v[0] + v[2] for key, v in acc.items()):  # never wet: not recorded (zeros)
+            # a shadow that was never wet was not recorded (zeros); the served forecasts and persistence always show,
+            # so a dry day reads "Regenfälle 0" and missed rain shows as POD 0 (29.11.2026: the 28.11. report had an
+            # empty section - every forecast dry, so nothing was printed at all)
+            if k not in ("rainy", "own", "persist") and not any(key[0] == k and v[0] + v[2] for key, v in acc.items()):
+                continue
+            if not any(key[0] == k for key in acc):
                 continue
             cells = []
             for name, _, _ in BUCKETS:
