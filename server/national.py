@@ -519,6 +519,10 @@ class GermanyRv(Layer):
     # x0.79 .53/.23 -> x0.88 .58/.24 (x0.91 .61/.24), Poland west x0.76 .47/.15 -> x0.87 .55/.19 (x0.83 .55/.18),
     # Belgium / Luxembourg / E Netherlands x0.89 .64/.46 -> x1.10 .68/.49 (x1.17 .67/.47), Denmark south x0.94 .43/.28
     # -> x0.89 .51/.17, Switzerland north x1.36 .53/.34 -> x1.44 .54/.36, Germany x1.15 .64/.41 -> x1.15 .64/.40.
+    # ON in api-eun since server-v2.26 (30.11.2026, DE_BORDER_KM=30): natobs 20.-30.11., gauges outside Germany where the layer
+    # counted, served picture vs OPERA alone (10-min CSI): Austria 6 of 7 wet days worse (22.11. .36 vs .46, 23.11. .23 vs .33,
+    # 30.11. .02 vs .06 - W Tyrol x0.3 vs OPERA x1.5: German radars behind the Alpine ridge), Czechia 5 of 6, Poland 5 of 5;
+    # Belgium / Denmark mixed. The Germany share zone (de_share.py, Germany + 20 km + 40 km fade) is not touched by this.
     BORDER_KM = float(os.environ.get("DE_BORDER_KM", "0") or 0) or None
 
     def _window(self):
