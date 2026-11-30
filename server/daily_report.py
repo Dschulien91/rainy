@@ -48,23 +48,28 @@ JOBS = [
     ("Regen Deutschland gegen das spätere Radarbild: DWD, eigene, 'bleibt wie es ist' (pers) - CSI mit ~9 km Toleranz (Menge Vorhersage/real)",
      ["score_same.py", "dwd", "own", "pers"]),
     ("Regen Deutschland, dasselbe zellgenau (ohne Toleranz: wer trifft die Ränder)", ["score_same.py", "dwd", "own", "pers", "--strict"]),
-    ("Regen Deutschland: Varianten im Test (nur gemeinsame Läufe; own = ausgeliefert, seit v1.93 mit Wettermodell = model, pure = reines S-PROG wie bis v1.92)",
-     ["score_same.py", "dwd", "own", "pure", "model", "cells", "sprog0"]),
+    ("Regen Deutschland: Varianten im Test (nur gemeinsame Läufe; own = ausgeliefert, seit v1.93 mit Wettermodell = model, pure = reines S-PROG wie bis v1.92, modelh = model mit den feineren Stundenwerten des Wettermodells, seit v2.24)",
+     ["score_same.py", "dwd", "own", "pure", "model", "modelh", "cells", "sprog0"]),
     ("Regen Deutschland an den Regenmessern (rainy = DWD-Vorhersage wie in der App, own = eigene; CSI POD FAR)", ["score.py", "--rain-only"]),
     # each shadow row of score.py counts its own cases; only --same-with puts them on the same ones (24.11.2026: "pure"
     # looked far worse than own while being identical - it existed for one dry day only)
     ("Regen Deutschland an den Regenmessern, gleiche Fälle: own (ausgeliefert) gegen pure (alte Methode) und model", ["score.py", "--rain-only", "--same", "--same-with", "pure"]),
+    # server-v2.24 (30.11.2026): "modelh" = the served blend with the weather model's hourly sums (its 15-min sums come in
+    # 0.4 mm/h steps: 5-km blocks on the map at +90/+120 in light rain, own amount x0.83 at +120)
+    ("Regen Deutschland an den Regenmessern, gleiche Fälle: own (ausgeliefert) gegen modelh (Wettermodell aus Stundenwerten)", ["score.py", "--rain-only", "--same", "--same-with", "modelh"]),
     ("Regen-Alarme: Anteil richtiger Alarme (Regen am Regenmesser innerhalb +-15 min um den vorhergesagten Beginn); point = Regel am Punkt, circle = echte Alarmregel (5-km-Kreis); reliability = wie oft es je nach vorhergesagtem nassen Anteil des Kreises wirklich regnete", ["verify_alerts.py"]),
     ("Regen Europa, ganzes OPERA-Gebiet", ["score_same.py", "own", "pers", "--log", "eugrid"]),
     ("Regen Europa, zellgenau", ["score_same.py", "own", "pers", "--log", "eugrid", "--strict"]),
-    ("Regen Europa: Varianten im Test (oro = Bergregen bleibt stehen, cells = mit Modell-Schauern, sprog0 = ohne Mitführen des letzten Bildes)",
-     ["score_same.py", "own", "oro", "cells", "sprog0", "--log", "eugrid"]),
+    # 30.11.2026: these two sections read the OPERA instance, which has had no shadows since server-v2.17 (28.11.: a simple
+    # reference nowcast) - the report showed "4 runs, server-v2.18" for days; they now read the app's default picture (eun)
+    ("Regen Europa, eigenes Bild: Varianten im Test (own = ausgeliefert, own0 = ohne Modell-Blend, nooro = ohne Bergregen, nwp = 4-km-Referenz des Blends)",
+     ["eun:score_same.py", "own", "own0", "nooro", "nwp", "pers", "--log", "eugrid"]),
     # server-v2.19: the own picture serves "oro" outside Austria; "nooro" = its forecast without it (same runs, same blend)
     ("Regen Europa, eigenes Bild (Standard in der App): ausgeliefert (own, seit v2.19 mit Bergregen außer in Österreich) gegen ohne Bergregen (nooro), zellgenau",
      ["eun:score_same.py", "own", "nooro", "pers", "--log", "eugrid", "--strict"]),
     # NWP_SERVE (18.11.2026): own = served with the rapid-update model blend, own0 = without it, nwp = the 4 km reference
-    ("Regen Europa: Modell-Blend (own = ausgeliefert mit Blend, own0 = ohne, nwp = 4-km-Referenz des Blends)",
-     ["score_same.py", "own", "own0", "nwp", "--log", "eugrid"]),
+    ("Regen Europa, eigenes Bild: Modell-Blend zellgenau (own = ausgeliefert mit Blend, own0 = ohne, nwp = 4-km-Referenz des Blends)",
+     ["eun:score_same.py", "own", "own0", "nwp", "--log", "eugrid", "--strict"]),
     ("Regen Europa, Ausschnitt wie WetterOnline", ["score_same.py", "own", "pers", "--log", "eugrid", "--area", "wo"]),
     ("Regen Europa an den österreichischen Regenmessern: eigene (own) gegen den Nowcast des österreichischen Wetterdienstes (inca) und 'bleibt so' (pers)",
      ["score_inca.py"]),

@@ -109,7 +109,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.23"
+VERSION = "server-v2.24"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -304,6 +304,11 @@ class ModelRain:
         self.region, self.deg = region, region.MODEL_DEG
         self.lock = threading.Lock()
         self.times = self.rate = None   # times: (T,) ms at the middle of each 15 min interval; rate: (T, nlat, nlon) mm/h
+        # the same from the HOURLY sums (regions with HOURLY_TOO, server-v2.24): Open-Meteo stores precipitation in
+        # 0.1 mm, so a 15-min sum can only say 0 / 0.4 / 0.8 mm/h - light rain became 0.05-degree blocks of 0.4 and 0.8
+        # on the map at +90/+120 (Rosenheim 30.11.2026) and drizzle below ~0.2 mm/h vanished; the hourly sum is 4x finer
+        self.times_h = self.rate_h = None  # times_h: (T,) ms at the middle of each hour
+        self.hourly = getattr(region, "HOURLY_TOO", False)
         self.issued = 0
         self.points = self.lats = self.lons = self.maps = None
 
@@ -349,6 +354,7 @@ class ModelRain:
                 "longitude": ",".join(f"{v:.3f}" for v in lo[i:i + self.BATCH]),
                 "minutely_15": "precipitation", "past_minutely_15": "1", "forecast_minutely_15": "14",
                 "timeformat": "unixtime",
+                **({"hourly": "precipitation", "past_hours": "2", "forecast_hours": "6"} if self.hourly else {}),
                 **({"models": self.region.MODELS} if getattr(self.region, "MODELS", None) else {})}).encode()
             req = urllib.request.Request(f"{OPENMETEO_URL}/v1/forecast", data=body,
                                          headers={"Content-Type": "application/x-www-form-urlencoded"})
@@ -358,14 +364,26 @@ class ModelRain:
             if times is None:
                 times = np.array(d[0]["minutely_15"]["time"], np.int64) * 1000 - 450_000  # value = sum of the previous 15 min
                 vals = np.zeros((len(times), len(self.points)), np.float32)
+                if self.hourly:  # hourly value = sum of the previous hour
+                    times_h = np.array(d[0]["hourly"]["time"], np.int64) * 1000 - 1_800_000
+                    vals_h = np.zeros((len(times_h), len(self.points)), np.float32)
             for j, e in enumerate(d):
                 vals[:, i + j] = [v or 0.0 for v in e["minutely_15"]["precipitation"]]
+                if self.hourly:
+                    vals_h[:, i + j] = [v or 0.0 for v in e["hourly"]["precipitation"]]
         rate = np.zeros((len(times), len(self.lats) * len(self.lons)), np.float32)
         rate[:, self.points] = vals * 4.0  # mm per 15 min -> mm/h
         rate = rate.reshape(len(times), len(self.lats), len(self.lons))
+        rate_h = None
+        if self.hourly:
+            rate_h = np.zeros((len(times_h), len(self.lats) * len(self.lons)), np.float32)
+            rate_h[:, self.points] = vals_h  # mm per hour = mm/h
+            rate_h = rate_h.reshape(len(times_h), len(self.lats), len(self.lons))
         issued = int(time.time() * 1000)
         with self.lock:
             self.times, self.rate, self.issued = times, rate, issued
+            if self.hourly:
+                self.times_h, self.rate_h = times_h, rate_h
         self._log(issued, times, rate)
         return len(self.points)
 
@@ -900,6 +918,7 @@ class DeModelArea:
     """The German radar grid as a ModelRain region: model points only where the map shows the radar."""
     name, MODEL_DEG = "de_model", 0.05  # ICON-D2 has ~2.2 km; 0.05 deg (~4-5 km) is plenty for blending
     MODELS = MODEL_DOMAIN = None        # best model per place, no area limit (ModelRain reads both)
+    HOURLY_TOO = True                   # also the hourly sums: shadow "modelh" (server-v2.24, see ModelRain)
 
     def __init__(self, de):
         self.de, self.KM_PER_PX = de, de.KM_PER_PX
@@ -975,6 +994,15 @@ class OwnNowcast:
         # ("mix" = DWD to +30 fading to own was dropped: by construction it equals dwd early and own late.)
         cells = blend_new_cells(self.model, [g.astype(np.float32) for g in fc], ref, km_per_px=de.KM_PER_PX)
         cells = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(cells)}
+        # shadow "modelh" (server-v2.24): "model" with the model's HOURLY sums (0.1 mm/h steps) instead of its 15-min
+        # sums (0.4 mm/h steps: blocks at +90/+120 in light rain, drizzle lost) - same blend, same new showers
+        modelh = None
+        with self.model.lock:
+            th, rh, issued = self.model.times_h, self.model.rate_h, self.model.issued
+        if rh is not None and ref - issued <= MODEL_MAX_AGE_MS:
+            mh = [g.astype(np.float32) for g in fc]
+            mh = blend_new_cells(self.model, self.model.blend(mh, ref, th, rh), ref, th, rh, km_per_px=de.KM_PER_PX)
+            modelh = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(mh)}
         dwd_new = self._dwd_new_cells(ref)  # takes de.lock itself: not inside the block below
         with de.lock:
             if de.ref == ref:
@@ -983,7 +1011,8 @@ class OwnNowcast:
                 # plain S-PROG stays measured as the shadow "pure" (also recorded while OWN_MODEL is off, then = own)
                 de.set_own(ref, model if OWN_MODEL else grids)
                 # scored by fcverify only; dwdnew = DWD's own forecast plus the model's new showers in the 2nd hour
-                de.fc_shadow = {"model": model, "pure": grids, "dwdnew": dwd_new, "cells": cells, "sprog0": sprog0}
+                de.fc_shadow = {"model": model, "pure": grids, "dwdnew": dwd_new, "cells": cells, "sprog0": sprog0,
+                                **({"modelh": modelh} if modelh else {})}
         self.done = ref
         log(f"[{datetime.now():%H:%M:%S}] own nowcast: run {datetime.fromtimestamp(ref / 1000, timezone.utc):%H:%M}Z in {time.time() - started:.0f}s")
         if DE_SHARE is not None:  # Germany inside the own Europe picture (de_share.py, server-v2.18)
