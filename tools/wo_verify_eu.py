@@ -11,6 +11,7 @@ their view): "own" (served), "sprog" (S-PROG alone), "pers" (nothing moves).
 
   python tools/wo_verify_eu.py        -> CSI (POD/FAR) per lead: wo, wo-self (vs their own later image), own, sprog, pers
   python tools/wo_verify_eu.py -v     -> one line per frame
+  python tools/wo_verify_eu.py --eun  -> "own" = the own Europe picture's forecast (app default; vs its own picture)
 """
 import glob
 import json
@@ -97,9 +98,15 @@ def shots():
     return out
 
 
+# --eun (30.11.2026): our rows from the own Europe picture (verify_log/eun, the app's default since 12.11.) instead of the
+# OPERA instance, which serves only a simple reference nowcast since server-v2.17 (28.11.) - its "own" stopped being
+# what users see. eun's rows are scored against its own picture (not OPERA): copy verify_log/eun/eugrid_*.jsonl first.
+ROWS_DIR = os.path.join(LOG, "eun") if "--eun" in sys.argv else LOG
+
+
 def rows():
     out = {}
-    for p in glob.glob(os.path.join(LOG, "eugrid_*.jsonl")):
+    for p in glob.glob(os.path.join(ROWS_DIR, "eugrid_*.jsonl")):
         with open(p) as f:
             for line in f:
                 r = json.loads(line)
