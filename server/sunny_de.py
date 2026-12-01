@@ -101,6 +101,22 @@ CTH_WAIT_S = 15 * 60           # ... at most this long after its SIDhr file appe
 # are never a grid truth (obs_share) and a SIDhr file that arrives later replaces them. SUNNY_IR_FALLBACK=0: off.
 IR_FALLBACK = os.environ.get("SUNNY_IR_FALLBACK", "1") != "0"
 IR_FALLBACK_MS = 30 * 60_000
+# 01.12.2026 08:50-12:10Z: the SIDhr files AND the 10-min CTH files ("nEU", both from the rapid scan) stopped together,
+# so the fallback above found no CTH slot and did nothing; once SIDhr came back, everything before 12:10Z was older
+# than OBS_KEEP_MS and the app's timeline showed no clouds for its whole past hour (the user saw it). DWD's 15-min
+# full-disc files kept coming all along: SIDin<T>FDv3.nc (full disc, 0.05 deg, ~27 MB, uncompressed) with SID (the
+# direct irradiance on the level = DNI x sin(elevation)), and CTHin<T>.nc.bz2 (35-63 N / 20 W-28 E). The fallback now
+# takes every 10-min slot one of them has (:00 and :30) - the DNI from SID by day, the cloud tops from either CTH file.
+# (SIDin<T>DEv3.nc, the same values cut to 5-16 E / 46-57 N, 100 kB, is NOT used: the sunny area reaches beyond it, and
+# where it ends the map switched to the IR cloud tops along two straight north-south lines.) SID / sin(elev) is far too
+# sunny next to SIDhr (v3 vs v4 retrieval, worst at low sun), hence SIDIN_F, fitted 01.12.2026 on 30.11. + 01.12. (DEv3
+# at :00 / :30 vs the DWD sunshine stations, SD_10 of the next 10 min, sun >= 5 deg, 1163 values): MAE / bias at factor
+# 1.0 .135 / +.069, 0.7 .101 / +.020, 0.55 .086 / -.005, 0.4 .078 / -.032 - and on the map against SIDhr at 08:00 / 08:30
+# / 12:30 the best match too (12:30 mean share .38 vs .39, sunny or not agree .95; FDv3 there = DEv3 exactly). The
+# served SIDhr analysis had MAE .070 on those days, the weather model (nwp +10) .163.
+SIDIN_RE = r"SIDin(\d{12})FDv3\.nc(?!\.)"
+CTH15_RE = r"CTHin(\d{12})\.nc\.bz2"
+SIDIN_F = 0.4
 # sun geometry
 SUN_ELEV = 3.0                 # below: no sunshine (the beam is too weak and the retrieval unreliable)
 DAY_ELEV = 8.0                 # above: k from DNI alone; between SUN_ELEV and DAY_ELEV it fades into the IR cloud top height
@@ -1079,17 +1095,22 @@ class SunnyDE:
         return None if g is None else g.astype(np.float32)
 
     # ---------- observation ----------
-    def ingest(self, ts, sid_data, cth_data=None):
+    def ingest(self, ts, sid_data, cth_data=None, sidin=False):
         """One satellite slot: SIDhr file bytes (+ CTH file bytes) -> k, share and map value at ts.
-        sid_data None (IR_FALLBACK, DWD's SIDhr late): the weather model's k in place of the DNI's."""
+        sid_data None (IR_FALLBACK, DWD's SIDhr late): the weather model's k in place of the DNI's; sidin: sid_data is
+        a 15-min SIDin file (SIDIN_F)."""
         e = self.elev(ts)
         if sid_data is None:
             mk = self._model_k(ts)
             k_dni = mk if mk is not None else np.full(e.shape, np.nan, np.float32)
             k_dni_o = None
         else:
-            lat, lon, v = read_nc(sid_data, ["DNI"])
-            dni = self.grid.regrid(lat, lon, v["DNI"], sigma=(0.8, 0.5))
+            if not sidin:
+                lat, lon, v = read_nc(sid_data, ["DNI"])
+                dni = self.grid.regrid(lat, lon, v["DNI"], sigma=(0.8, 0.5))
+            else:  # a 15-min SIDin file (the fallback, SIDIN_F): SID, the direct irradiance on the level, as DNI
+                lat, lon, v = read_nc(sid_data, ["SID"])
+                dni = self.grid.regrid(lat, lon, v["SID"]) / np.sin(np.radians(np.maximum(e, SUN_ELEV))) * SIDIN_F
             del v
             k_dni = np.where(e >= SUN_ELEV, np.clip(dni / clear_dni(e, self.low_f), 0, K_MAX), np.nan).astype(np.float32)
             # the same with the other low-sun factor, for the shadow "lowf03" / "lowf10" (see LOW_F)
@@ -1385,9 +1406,9 @@ class SunnyDE:
                 self._drop_slot(t, "its sun share differs from the images before and after it by more than "
                                    f"{JUMP_MAX} on average")
 
-    def add_slot(self, ts, sid_data, cth_data=None):
+    def add_slot(self, ts, sid_data, cth_data=None, sidin=False):
         """Ingest one slot as the newest image, make the forecast, hand it to the verification. False: slot skipped."""
-        k, share, disp = self.ingest(ts, sid_data, cth_data)
+        k, share, disp = self.ingest(ts, sid_data, cth_data, sidin)
         self._kfog_ref, self._klow_ref = self._k_fog, self._k_low
         jump = self._jump(ts, share)
         if jump is not None and jump > JUMP_MAX and ts - STEP_MS in self.obs:
@@ -1564,29 +1585,40 @@ class SunnyDE:
         return n
 
     def _ir_fallback(self, newest_sid):
-        """DWD's SIDhr files late (24.11.2026: none after 07:00Z for hours) while the CTH files keep coming: the slots
-        after the newest SIDhr one are made without the DNI (model by day, IR cloud tops at low sun / night, see
-        IR_FALLBACK), so the map and the forecast go on instead of freezing. Returns the number of slots added."""
+        """DWD's SIDhr files late (24.11.2026: none after 07:00Z for hours; 01.12.2026 08:50-12:10Z with the 10-min CTH
+        too): the slots after the newest SIDhr one are made from the 15-min SIDin file by day (SIDIN_F), else the model,
+        and the IR cloud tops (10- or 15-min CTH) at low sun / night, see IR_FALLBACK - so the map, its history and the
+        forecast go on instead of freezing or emptying. Returns the number of slots added."""
         now = time.time() * 1000
         if now - newest_sid < IR_FALLBACK_MS + 20 * 60_000:  # a SIDhr file normally comes ~16 min after its slot
             return 0
+        # 01.12.2026: the 10-min CTH ("nEU") stopped with SIDhr - the 15-min full-disc files go on (see SIDIN_F)
         cths = self._listing(CTH_URL, r"CTHin(\d{12})nEU\.nc\.bz2")
-        want = [t for t in sorted(cths) if t > newest_sid and t not in self.obs and t not in self.skipped
-                and t > (self.ref or 0) and t > max(cths) - OBS_KEEP_MS]
-        if not cths or max(cths) - newest_sid < IR_FALLBACK_MS or not want:
+        cth15 = self._listing(CTH_URL, CTH15_RE)
+        sidin = self._listing(SID_URL, SIDIN_RE)
+        have = {t for t in set(cths) | set(cth15) | set(sidin) if t % STEP_MS == 0}  # 15-min files: :00 and :30
+        if not have or max(have) - newest_sid < IR_FALLBACK_MS:
             return 0
-        n = 0
+        want = [t for t in sorted(have) if t > newest_sid and t not in self.obs and t not in self.skipped
+                and t > (self.ref or 0) and t > max(have) - OBS_KEEP_MS]
+        n, kinds = 0, set()
         for t in want[-7:]:
-            cth = self.fetch(CTH_URL + cths[t], timeout=120)
+            sid = (self.fetch(SID_URL + sidin[t], timeout=180)
+                   if t in sidin and float(np.nanmax(self.elev(t))) >= SUN_ELEV else None)
+            name = cths.get(t) or cth15.get(t)
+            cth = self.fetch(CTH_URL + name, timeout=120) if name else None
+            if sid is None and cth is None:  # only a SIDin file, and the sun is down: nothing to make it from
+                continue
             self.ir_only.add(t)
-            if self.add_slot(t, None, cth):
+            if self.add_slot(t, sid, cth, sidin=sid is not None):
                 n += 1
+                kinds.add("15-min SID" if sid is not None else "model / cloud tops")
             else:
                 self.ir_only.discard(t)
         self.ir_only = {t for t in self.ir_only if t > now - OBS_KEEP_MS}
         if n:
             self.log(f"sunny: DWD's SIDhr files late (newest {ts_stamp(newest_sid)}), {n} slot(s) up to "
-                     f"{ts_stamp(want[-1])} without the DNI (model by day, IR cloud tops at low sun)")
+                     f"{ts_stamp(want[-1])} from {' + '.join(sorted(kinds))} (IR cloud tops at low sun)")
         return n
 
     def verify_step(self):
