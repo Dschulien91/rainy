@@ -62,6 +62,7 @@ FADE_KM = 30.0
 # 03.11.). BORDER_KM of it is shown like Germany (no hatching); 0 = Germany only.
 BORDER_KM = float(os.environ.get("BORDER_KM", "50"))
 COVER_ERODE_KM = 10.0  # stay clear of the ragged outer edge of the radar range
+COVER_GROW_PX = 500    # new data pixels (~1 km each) an RV file must add before the range is recomputed
 GERMANY_BOX = (5.87, 47.27, 15.04, 55.06)  # lon0, lat0, lon1, lat1
 # Europe test instance (EDITION=eu): the OPERA area most people look at, pre-rendered at the overview zooms 3-6 (~100 tiles
 # per time step); closer zooms are rendered on demand and cached like the rest
@@ -142,7 +143,12 @@ class GermanyDwd:
         self.val = np.array(list(self.CLASSES.values()), np.float32)
         self.rv_maps = None
         self.border_km = self._border_km()
-        self.covered = None   # where the DWD radars reach (from the first RV file); until then: everywhere
+        self.covered = None   # where the DWD radars reach (union of the RV files' ranges); until then: everywhere
+        # server-v2.28: the range grows when an RV file covers more than all files before it. Until then it came from
+        # the FIRST file only: started on 30.11.2026 10:36Z while Boostedt was out, the Germany instance (and the
+        # Germany part of the own Europe picture, de_share) lacked that radar's range beyond the border for 27 hours.
+        self.cover_valid, self.cover_ver = None, 0  # union of the no-data masks (DWD grid); bumped on every change
+        self._cover_lock = threading.Lock()
         self._set_area()
         self.pool = ThreadPoolExecutor(4)
 
@@ -178,6 +184,20 @@ class GermanyDwd:
         km_in = cv2.distanceTransform((v > 0.5).astype(np.uint8), cv2.DIST_L2, 5) * self.KM_PER_PX
         self.covered = np.clip((km_in - COVER_ERODE_KM) / FADE_KM, 0.0, 1.0).astype(np.float32)
         self._set_area()
+
+    def _grow_coverage(self, valid, maps):
+        """valid: an RV file's data mask (DWD grid). The radar range = the union of all files seen; recomputed only
+        when this file adds more than COVER_GROW_PX pixels (a radar back after an outage at the start)."""
+        with self._cover_lock:
+            if self.cover_valid is not None:
+                if int((valid & ~self.cover_valid).sum()) <= COVER_GROW_PX:
+                    return
+                valid = valid | self.cover_valid
+            self.cover_valid = valid
+            self._set_coverage(valid, maps)
+            self.cover_ver += 1
+            if self.cover_ver > 1:
+                self.log(f"DWD radar range grew (now {int(valid.sum())} pixels with data)")
 
     def to_pixels(self, x, y):
         x0, y0, x1, y1 = self.BBOX
@@ -277,8 +297,8 @@ class GermanyDwd:
                         self.rv_maps = dwd_grid_maps(f, self)
                     w = f["dataset1/data1/what"].attrs
                     raw = f["dataset1/data1/data"][:]
-                    if self.covered is None and BORDER_KM > 0:
-                        self._set_coverage(raw != w["nodata"], self.rv_maps)
+                    if BORDER_KM > 0 and (self.covered is None or lead == 0):
+                        self._grow_coverage(raw != w["nodata"], self.rv_maps)
                     mm5 = despeckle(np.where(raw == w["nodata"], 0.0, np.maximum(raw * float(w["gain"]) + float(w["offset"]), 0.0)).astype(np.float32))
                 g = cv2.remap(mm5 * 12.0 * self.GAIN_RV, *self.rv_maps, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
                 out[run + lead * 60_000] = g.astype(np.float16)

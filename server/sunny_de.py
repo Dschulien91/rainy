@@ -182,6 +182,12 @@ STATION_LAG_MS = 10 * 60_000   # SD_10 stamped T covers (T-10, T]; the satellite
 # the previous image by more than JUMP_MAX on average is skipped; after JUMP_ACCEPT skipped slots in a row it counts.
 JUMP_MAX = 0.35
 JUMP_ACCEPT = 2
+# The same at night (server-v2.28): the check above looks at the daytime share only, so a bad slot after sunset went
+# through. 01.12.2026 17:00Z, 21:10Z and 23:50Z single images showed Germany almost fully overcast (clear part of the
+# displayed map 0.36 -> 0.02 -> 0.36; 23:50Z: DWD's CTH file itself read cloud on 99.6 % of its area) and stayed in the
+# timeline for three hours. Measured on the displayed share (what the map shows at night) where the sun is below
+# SUN_ELEV: mean |change| per 10 min over 20.11.-01.12. p50 .02, p99 .14, largest normal .145; the bad ones .17-.34.
+NIGHT_JUMP_MAX = 0.16
 TRUTH_KEEP_MS = 8 * 3600_000
 # Low sun: CS_A is fitted to the clearest pixels of an image, but at a low sun the beam through the usual haze is far
 # weaker. Where the IR cloud tops said "clear" (07.-09.11., 4 M pixels at sunrise/sunset) the beam was sunny in only
@@ -1376,6 +1382,20 @@ class SunnyDE:
         m = (self.inside() > 0.5) & (self.elev(ts) >= SCORE_ELEV) & np.isfinite(share) & np.isfinite(prev.astype(np.float32))
         return float(np.abs(share[m] - prev.astype(np.float32)[m]).mean()) if m.sum() >= 500 else None
 
+    def _night_jump(self, ts, disp, back=(1, 2)):
+        """Mean |displayed share - an earlier image's| where the sun is below SUN_ELEV inside the shown area (the first
+        of `back` steps that exists), or None without such an image or with fewer than 2000 such pixels."""
+        with self.lock:
+            prev = next((self.disp[ts - b * STEP_MS] for b in back if ts - b * STEP_MS in self.obs
+                         and ts - b * STEP_MS in self.disp), None)
+        if prev is None:
+            return None
+        m = (self.inside() > 0.5) & (self.elev(ts) < SUN_ELEV) & (disp != 255) & (prev != 255)
+        if m.sum() < 2000:
+            return None
+        sh = lambda d: (d[m].astype(np.float32) / 254 - 0.05) / 0.8
+        return float(np.abs(sh(disp) - sh(prev)).mean())
+
     def _spike(self, ts, share):
         """True when the image at ts differs by more than JUMP_MAX from the images before and after it (each one that
         exists, at least one): a bad SIDhr file in the history. 26.11.2026: DWD's 08:30Z file (0.8 MB instead of ~3 MB)
@@ -1420,6 +1440,18 @@ class SunnyDE:
             self.skipped.add(ts)
             self.skips_in_row += 1
             self.log(f"sunny: slot {ts_stamp(ts)} skipped (sun share jumps by {jump:.2f} on average)")
+            return False
+        nj = self._night_jump(ts, disp)  # the same for the clouds shown at night (NIGHT_JUMP_MAX)
+        if nj is not None and nj > NIGHT_JUMP_MAX and ts - STEP_MS in self.obs:
+            before = self._night_jump(ts, disp, back=(2,))
+            if before is not None and before <= NIGHT_JUMP_MAX:
+                self._drop_slot(ts - STEP_MS, f"night clouds jumped by {nj:.2f} on average and back")
+                nj = None
+        if nj is not None and nj > NIGHT_JUMP_MAX and self.skips_in_row < JUMP_ACCEPT:
+            self.skipped.add(ts)
+            self.skips_in_row += 1
+            self.log(f"sunny: slot {ts_stamp(ts)} skipped (night clouds jump by {nj:.2f} on average; CTH file "
+                     f"{getattr(self, '_cth_used', None)})")
             return False
         self.skips_in_row = 0
         with self.lock:
@@ -1562,6 +1594,7 @@ class SunnyDE:
                     if near:
                         c = min(near, key=lambda c: abs(c - t))
                         cth = self.fetch(CTH_URL + cths[c], timeout=120)
+                        self._cth_used = cths[c]  # named when the slot is skipped (NIGHT_JUMP_MAX)
                 except Exception as ex:
                     self.log(f"sunny: CTH failed: {ex}")
             data = self.fetch(SID_URL + sids[t], timeout=120)

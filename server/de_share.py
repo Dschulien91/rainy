@@ -40,6 +40,7 @@ class Export:
     def __init__(self, de, log_dir, log):
         self.de, self.file, self.log = de, path(log_dir), log
         self.maps = None  # (r0, c0, mapx, mapy, weight) once the DWD coverage is known
+        self.ver = None   # the coverage version (mosaic.GermanyDwd.cover_ver) the maps were made for
 
     def _prepare(self):
         de = self.de
@@ -65,8 +66,9 @@ class Export:
         return r0 + a, c0 + c, col[a:b, c:d].copy(), row[a:b, c:d].copy(), w[a:b, c:d].copy()
 
     def write(self, ref):
-        if self.maps is None:
-            self.maps = self._prepare()
+        ver = getattr(self.de, "cover_ver", 0)
+        if self.maps is None or ver != self.ver:  # server-v2.28: again when the DWD radar range grew
+            self.maps, self.ver = self._prepare(), ver
             if self.maps is None:
                 return
         r0, c0, col, row, w = self.maps
@@ -95,7 +97,11 @@ class Merge:
     def __init__(self, log_dir, log, cell):
         self.file, self.log, self.cell = path(log_dir), log, cell
         self.mtime, self.data = None, None
-        self.orig = {}       # measured step -> (its own sub-grid before the first merge, the merged array): exact fade band
+        # measured step -> (its own sub-grid before the first merge, the merged array, the sub-grid's box): exact fade
+        # band. The box is kept since server-v2.28: an export with another box (the Germany instance restarted with
+        # another radar range; 30.11. and 01.12.2026: 469 vs 486 rows) failed with "operands could not be broadcast"
+        # for the next hour and the measured steps showed the Europe composite over Germany meanwhile.
+        self.orig = {}
         self.state = None    # last logged state ("on" / why not)
         self.lock = threading.Lock()
 
@@ -150,12 +156,19 @@ class Merge:
                         if i is None:
                             continue
                         cur = region.obs[t]
+                        box = (r0, c0, h, wd)
                         if t not in self.orig or self.orig[t][1] is not cur:  # new step, or loaded again (OPERA late)
-                            self.orig[t] = (np.array(cur[sl], np.float32), None)
+                            self.orig[t] = (np.array(cur[sl], np.float32), None, box)
+                        elif self.orig[t][2] != box:  # another export box: put the own values back, take them anew
+                            o_sub, _, (a0, b0, ah, aw) = self.orig[t]
+                            base = cur.copy()
+                            base[a0:a0 + ah, b0:b0 + aw] = o_sub.astype(base.dtype)
+                            cur = base
+                            self.orig[t] = (np.array(cur[sl], np.float32), None, box)
                         g = cur.copy()
                         g[sl] = self._mix(self.orig[t][0], grids[i].astype(np.float32), w)
                         region.obs[t] = g
-                        self.orig[t] = (self.orig[t][0], g)
+                        self.orig[t] = (self.orig[t][0], g, box)
                 self._note("on" if n else "no matching steps")
         except Exception as e:
             self._note(f"failed: {e}")
