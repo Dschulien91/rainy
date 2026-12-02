@@ -1600,7 +1600,8 @@ class SunnyDE:
             data = self.fetch(SID_URL + sids[t], timeout=120)
             if t < (self.ref or 0):  # an older slot that arrived late: history only, no forecast from it
                 k, share, disp = self.ingest(t, data, cth)
-                if self._spike(t, share):
+                nj = [j for j in (self._night_jump(t, disp), self._night_jump(t, disp, back=(-1, -2))) if j is not None]
+                if self._spike(t, share) or (nj and min(nj) > NIGHT_JUMP_MAX):
                     self.skipped.add(t)
                     self.log(f"sunny: late slot {ts_stamp(t)} skipped (sun share differs from its neighbours by "
                              f"more than {JUMP_MAX} on average)")
