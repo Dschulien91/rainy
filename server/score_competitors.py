@@ -172,8 +172,7 @@ def truth_europe(keys):
         st = [ST[INDEX[k]] for k in keys if k in INDEX]
         for c in sorted({s[0] for s in st}):
             try:
-                for sid, series in cng.GAUGES[c]([s[1] for s in st if s[0] == c], since, until).items():
-                    out.setdefault(c, {}).setdefault(sid, {}).update(series)
+                cng.merge_live(out, c, cng.GAUGES[c]([s[1] for s in st if s[0] == c], since, until))
             except Exception as e:
                 print(f"  ({c} gauges, live: {e})")
     return out

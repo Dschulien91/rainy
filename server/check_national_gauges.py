@@ -1405,11 +1405,40 @@ def truth(st, since, until, live=True):
         for c, fn in GAUGES.items():
             ids = [s[1] for s in st if s[0] == c]
             try:
-                for sid, series in fn(ids, since, until).items():
-                    out[c].setdefault(sid, {}).update(series)
+                merge_live(out, c, fn(ids, since, until))
             except Exception as e:
                 print(f"  ({c} gauges, live: {e})")
     return out
+
+
+def merge_live(out, c, got):
+    """got {gauge id: {ts: mm}} from a source right now -> out[c], on top of the archive: only times the archive does
+    not hold and only values implausible() keeps (server-v2.29). Before, the live values replaced the archive's
+    unchecked: on 02.12.2026 score_competitors showed SMHI's gauge mean 0.167 / 0.070 / 0.267 / 0.072 mm/h at
+    +30 / +60 / +90 / +120 on the same ~7400 cases (archive alone: 0.069 / 0.066 / 0.071 / 0.069) and every amount
+    ratio in Sweden swung x0.2 <-> x1.0 - values the archive had dropped as implausible came back from the source."""
+    mine = out.setdefault(c, {})
+    by_day = {}
+    for sid, series in got.items():
+        have = mine.get(sid, {})
+        for t, v in series.items():
+            if v is not None and t not in have:
+                by_day.setdefault(int(t // 86400_000), {}).setdefault(sid, {})[int(t)] = float(v)
+    for day, sers in by_day.items():
+        ids = list(sers)
+        mm = np.full((len(ids), 144), np.nan, np.float32)
+        slot = lambda t: min(143, max(0, int((t - day * 86400_000) // 600_000)))
+        for i, sid in enumerate(ids):
+            for t, v in mine.get(sid, {}).items():  # the archive's values of that day: context for repeats / spikes
+                if t // 86400_000 == day:
+                    mm[i, slot(t)] = v
+            for t, v in sers[sid].items():
+                mm[i, slot(t)] = v
+        bad = implausible([f"{c}:{s}" for s in ids], mm)
+        for i, sid in enumerate(ids):
+            for t, v in sers[sid].items():
+                if not bad[i, slot(t)]:
+                    mine.setdefault(sid, {})[t] = v
 
 
 def table(name, g, cols, ths=(0.1, 0.3, 1.0), unit="mm/h"):
