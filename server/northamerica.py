@@ -219,6 +219,20 @@ class MetarGauges:
         self.ca_done = set()   # hours of SWOB already read
         self.sky = MetarSky()   # cloud cover, the station truth of sunny for the Americas (sunny_na.py)
         self.precip_ok = {}     # station -> its newest report has "AO2" and no "PNO" (MinuteGauges reads it)
+        self.recent = []        # (station, t, mm) of the last STUCK_KEEP_MS, for gauge_qc.stuck_gauges
+        self.stuck = set()      # stations whose rows are not stored (logged once)
+
+    def _drop_stuck(self, rows):
+        """rows (sid, lat, lon, t, mm) without those of a stuck gauge (gauge_qc.py, server-v2.29)."""
+        import gauge_qc
+        now = time.time() * 1000
+        self.recent = [r for r in self.recent if r[1] > now - 12 * 3600_000] + [(r[0], r[3], round(r[4], 2)) for r in rows
+                                                                               if (r[0], r[3]) not in self.seen]
+        bad = gauge_qc.stuck_gauges(self.recent)
+        for sid in sorted(bad - self.stuck):
+            self.log(f"metar: gauge {sid} stuck (the same value every hour) - its rows are not kept")
+        self.stuck = bad
+        return [r for r in rows if r[0] not in bad]
 
     def stations(self):
         import json
@@ -238,7 +252,7 @@ class MetarGauges:
         for sid, lat, lon, t, cover in metar_sky(raw):
             self.sky.add(sid, lat, lon, t, cover)
         self.precip_ok.update(precip_status(raw))
-        for sid, lat, lon, t, mm in metar_rows(raw):
+        for sid, lat, lon, t, mm in self._drop_stuck(list(metar_rows(raw))):
             if sid not in known:
                 new_st.append(("us", sid, round(lat, 4), round(lon, 4)))
                 known.add(sid)
@@ -266,7 +280,7 @@ class MetarGauges:
         st = self.stations()
         known = {s[1] for s in st}
         new_st, lines = [], {}
-        for sid, lat, lon, t, mm in rows:
+        for sid, lat, lon, t, mm in self._drop_stuck(list(rows)):
             if sid not in known:
                 new_st.append((country, sid, round(lat, 4), round(lon, 4)))
                 known.add(sid)

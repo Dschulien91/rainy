@@ -45,12 +45,16 @@ idx = {s[1]: k for k, s in enumerate(st)}
 now = time.time() * 1000
 since = now - HOURS * 3600_000
 truth = []
+import gauge_qc  # noqa: E402
 for fp in glob.glob(os.path.join(LOG, "metar", "*.jsonl")):
+    rows = []
     for line in open(fp):
         r = json.loads(line)
         # > 100 mm in an hour = a broken gauge's sentinel (Canada SWOB, stored before server-v1.67)
         if since <= r["t"] <= now - 30 * 60_000 and r["id"] in idx and 0 <= r["mm"] <= 100:
-            truth.append((idx[r["id"]], r["t"], r["mm"]))
+            rows.append((r["id"], r["t"], r["mm"]))
+    bad = gauge_qc.stuck_gauges(rows)  # stuck gauges (gauge_qc.py, server-v2.29)
+    truth += [(idx[sid], t, mm) for sid, t, mm in rows if sid not in bad]
 obs_files = {int(os.path.basename(f)[:-4]): f for f in glob.glob(os.path.join(cng.OBS_DIR, "*.npz"))}
 fc_files = {int(os.path.basename(f)[:-4]): f for f in glob.glob(os.path.join(cng.FC_DIR, "*.npz"))}
 obs_ts, fc_ts = np.array(sorted(obs_files)), np.array(sorted(fc_files))

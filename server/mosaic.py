@@ -62,7 +62,8 @@ FADE_KM = 30.0
 # 03.11.). BORDER_KM of it is shown like Germany (no hatching); 0 = Germany only.
 BORDER_KM = float(os.environ.get("BORDER_KM", "50"))
 COVER_ERODE_KM = 10.0  # stay clear of the ragged outer edge of the radar range
-COVER_GROW_PX = 500    # new data pixels (~1 km each) an RV file must add before the range is recomputed
+COVER_GROW_PX = 5000   # new data pixels (~1 km each) an RV file must add before the range is recomputed (one radar beyond
+                       # the border adds tens of thousands; with 500 the ragged range edge alone grew it 3x in 10 min)
 GERMANY_BOX = (5.87, 47.27, 15.04, 55.06)  # lon0, lat0, lon1, lat1
 # Europe test instance (EDITION=eu): the OPERA area most people look at, pre-rendered at the overview zooms 3-6 (~100 tiles
 # per time step); closer zooms are rendered on demand and cached like the rest

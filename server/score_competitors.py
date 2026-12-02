@@ -180,15 +180,21 @@ def truth_europe(keys):
 
 
 def truth_na(keys):
+    import gauge_qc
     want, out = {k.split(":", 1)[1] for k in keys}, {}
     for fp in glob.glob(os.path.join(LOG, "metar", "*.jsonl")):
+        rows = []
         for line in open(fp):
             try:
                 r = json.loads(line)
             except ValueError:
                 continue
             if r["id"] in want and SINCE - 3600_000 <= r["t"] <= UNTIL + 4 * 3600_000:
-                out.setdefault(r["id"], {})[r["t"]] = r["mm"]
+                rows.append((r["id"], r["t"], r["mm"]))
+        bad = gauge_qc.stuck_gauges(rows)  # a stuck gauge's repeating values (gauge_qc.py, 02.12.2026: K2W6)
+        for sid, t, mm in rows:
+            if sid not in bad:
+                out.setdefault(sid, {})[t] = mm
     return out
 
 
