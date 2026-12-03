@@ -109,7 +109,8 @@ class SunnyGoes(sunny_de.SunnyDE):
         del raw
         return np.where(cnt >= 5, acc / np.maximum(cnt, 1), np.nan).astype(np.float32)
 
-    def ingest(self, ts, data, cth_data=None):
+    def ingest(self, ts, data, cth_data=None, sidin=False):
+        """sidin: only for SunnyDE.add_slot's signature (DWD's 15-min SID files); GOES has no such fallback."""
         p = self.cloud_probability(data)
         k = np.where(np.isfinite(p), 1.0 - 0.95 * np.clip(p, 0, 1), np.nan).astype(np.float32)
         e = self.elev(ts)
