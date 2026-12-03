@@ -379,7 +379,8 @@ KEEP_RUNS = 3  # runs (10 min apart) whose map frames stay available for tile ke
 
 # sunny for all of Europe (the Europe test instance, server EDITION=eu): DWD's satellite files already cover
 # 35.5-59.8 N, 13 W-26 E; the grid is 4 km Web Mercator (~2.6 km on the ground at 50 N: 4x the Germany area's pixels
-# for ~11x its area), the weather model (fog cap, shadows) on a 0.25 deg grid from ICON-EU only (on the server's disk).
+# for ~11x its area), the weather model (fog cap, shadows) on a 0.25 deg grid from ICON-EU (on the server's disk; the
+# fog cap also from ICON-D2, see CLM_GATE).
 # Verified against the later analysis on the whole area and at the DWD stations (Germany) - files eusungrid_* and
 # eusunstation_* next to the Germany edition's.
 # Europe up to 66.8 N and from 25 W (15.11.2026, user: Norway, Sweden, Iceland were missing): DWD's SID / CTH end at
@@ -387,15 +388,39 @@ KEEP_RUNS = 3  # runs (10 min apart) whose map frames stay available for tile ke
 # mask has no data (67 N: 40 %, 68 N: 0) - that would need polar-orbiting satellites.
 _ex, _ey = merc(np.array([-25.0, 32.0]), np.array([35.6, 66.8]))
 EUROPE = {"bbox": (float(_ex[0]), float(_ey[0]), float(_ex[1]), float(_ey[1])), "cell": 4000.0,
-          "model": {"lats": (36.0, 59.5), "lons": (-12.0, 25.5), "deg": 0.25, "models": "icon_eu"}, "prefix": "eu",
-          "clm": True}
+          "model": {"lats": (36.0, 59.5), "lons": (-12.0, 25.5), "deg": 0.25, "models": "icon_eu",
+                    "low_models": "icon_seamless"}, "prefix": "eu", "clm": True}
 CLM_WMS = "https://view.eumetsat.int/geoserver/wms"   # EUMETView, public (no account), PNG maps of MSG products
 CLM_BOX, CLM_DEG = (-25.0, 35.5, 32.0, 67.5), 0.04     # lon0, lat0, lon1, lat1
+# The cloud mask also checks DWD's cloud tops (server-v2.31, Europe instance). CTHin...nEU is a one-channel product
+# ("cloud_top_height_FCI_IR10.5"): it reads cold clear ground at night as a cloud and puts the top where the
+# temperature profile is as cold. Po valley 03.12.2026 night: CTH 4.5-5 km on 85 % of the valley; EUMETSAT's
+# multi-channel mask 91 % clear; the airports' ceilometers NCD; the first sun's DNI 1.8-2.7x clear sky at Piacenza,
+# Verona and Bologna. The map and the morning forecast showed overcast (user, Piacenza, 08:30 local). The CTH k now
+# counts as clear where the mask says clear. The fog cap comes after it and still catches the fog the mask misses
+# (Linate FZFG). Test: the last IR-only slot before sunrise (or the first after sunset) held until the first (or last)
+# DNI-only slot with the sun >= 10 deg, at most 120 min apart, sunny yes/no. 02.12. sunrise, 01. + 02.12. sunset.
+# Accuracy, served (CTH + ICON-EU cap) -> gated:
+#   Europe  rise .713 -> .750  set .751 -> .783  (sunny area x0.46 -> 0.91, x0.59 -> 0.90)
+#   Po      rise .245 -> .761  set .155 -> .727  (the mask alone .823 / .840)
+#   France  .725 -> .766 / .837 -> .842   Iberia .575 -> .641 / .675 -> .708   Poland .517 -> .597 / .611 -> .689
+#   Germany .926 -> .913 / .816 -> .819   UK .847 -> .855 / .896 -> .898   Alps .562 -> .541 / .562 -> .581
+# The fog cap's ICON-EU was the other half of it: 100 % low cloud at Piacenza all night, ICON-D2 0 (the sky clear). The
+# Europe instance now caps with the lower of ICON-EU and icon_seamless (= ICON-D2 in its area, ICON-EU beyond:
+# SunModel low_models): fog only where both models have it. Gated, ICON-EU cap -> ICON-D2 alone -> the lower of both:
+#   Europe  rise .750 / .753 / .750   set .783 / .791 / .788
+#   Po      rise .761 / .657 / .795   set .727 / .855 / .860
+#   Germany rise .913 / .936 / .915   set .819 / .844 / .845   Poland .597 / .634 / .588, .689 / .698 / .686
+# Served now: Europe rise .713 -> .750, set .751 -> .788; Po .245 -> .795, .155 -> .860.
+CLM_GATE = os.environ.get("SUNNY_CLM_GATE", "1") != "0"
+CLM_GATE_MS = 20 * 60_000      # the mask image nearest the slot's scan (slot T ~T+7 min, mask image C ~C+11), at most
+CLM_KEEP_MS = OBS_KEEP_MS      # mask images kept for late slots
 
 
 def clm_cloud(fetch, ts):
     """EUMETSAT's MSG cloud mask (every 15 min, ~30 min late) as the cloud fraction on a regular lat/lon grid:
-    (lat ascending, lon, float32 1 = cloud / 0 = clear / NaN = no data), or None. The newest image at or before ts."""
+    (lat ascending, lon, float32 1 = cloud / 0 = clear / NaN = no data, image time ms), or None. The newest image
+    15 or 30 min before ts's quarter hour."""
     lon0, lat0, lon1, lat1 = CLM_BOX
     w, h = int(round((lon1 - lon0) / CLM_DEG)), int(round((lat1 - lat0) / CLM_DEG))
     for back in (15, 30):
@@ -412,7 +437,7 @@ def clm_cloud(fetch, ts):
             continue
         cloud = data & (a[..., 0] > 200) & (a[..., 1] > 200) & (a[..., 2] > 200)   # white = cloud; green / blue = clear
         frac = np.where(data, cloud.astype(np.float32), np.nan)[::-1]
-        return lat0 + (np.arange(h) + 0.5) * CLM_DEG, lon0 + (np.arange(w) + 0.5) * CLM_DEG, frac
+        return lat0 + (np.arange(h) + 0.5) * CLM_DEG, lon0 + (np.arange(w) + 0.5) * CLM_DEG, frac, t
     return None
 
 
@@ -475,9 +500,11 @@ class SunModel:
     """Weather model sunshine share (Open-Meteo minutely_15 sunshine_duration / 900 s) on a 0.1 deg grid over the
     shown area, for the "model" and "nwp" shadows."""
 
-    def __init__(self, grid, url, available, log, lats=(46.0, 56.0), lons=(2.0, 19.0), deg=MODEL_DEG, models=None):
+    def __init__(self, grid, url, available, log, lats=(46.0, 56.0), lons=(2.0, 19.0), deg=MODEL_DEG, models=None,
+                 low_models=None):
+        """low_models: further Open-Meteo models for the low cloud cover; the fog cap takes the lowest (see CLM_GATE)."""
         self.grid, self.url, self.available, self.log = grid, url, available, log
-        self.deg, self.models = deg, models
+        self.deg, self.models, self.low_models = deg, models, low_models
         self.lock = threading.Lock()
         self.times = self.share = None   # (T,) ms at the middle of each 15 min interval; (T, nlat, nlon)
         self.low_times = self.low = None  # hourly low cloud cover 0..1 (T, nlat, nlon), for fog under "clear" IR
@@ -531,6 +558,21 @@ class SunModel:
                 if e["minutely_15"].get("direct_normal_irradiance"):
                     dni[:, i + j] = [np.nan if v is None else v for v in e["minutely_15"]["direct_normal_irradiance"]]
                 low[:, i + j] = [np.nan if v is None else v / 100.0 for v in e["hourly"]["cloud_cover_low"]]
+            if self.low_models:
+                body = urllib.parse.urlencode({
+                    "latitude": ",".join(f"{v:.2f}" for v in la[i:i + MODEL_BATCH]),
+                    "longitude": ",".join(f"{v:.2f}" for v in lo[i:i + MODEL_BATCH]),
+                    "hourly": "cloud_cover_low", "past_hours": str(past_steps // 4 + 2),
+                    "forecast_hours": str(forecast_steps // 4 + 2), "timeformat": "unixtime",
+                    "models": self.low_models}).encode()
+                req = urllib.request.Request(f"{self.url}/v1/forecast", data=body,
+                                             headers={"Content-Type": "application/x-www-form-urlencoded"})
+                with urllib.request.urlopen(req, timeout=600) as r:
+                    d2 = json.loads(r.read())
+                for j, e in enumerate(d2 if isinstance(d2, list) else [d2]):
+                    v2 = [np.nan if v is None else v / 100.0 for v in e["hourly"]["cloud_cover_low"]]
+                    if len(v2) == len(low_times):  # the lowest of the models (NaN: the other one)
+                        low[:, i + j] = np.fmin(low[:, i + j], np.array(v2, np.float32))
         share = np.full((len(times), len(self.lats) * len(self.lons)), np.nan, np.float32)
         share[:, self.points] = vals
         share = share.reshape(len(times), len(self.lats), len(self.lons))
@@ -1043,7 +1085,7 @@ class SunnyDE:
         self.cycle_s = None
         self._st_pix = None
         self.skipped, self.skips_in_row = set(), 0  # slots rejected as implausible (JUMP_MAX)
-        self._clm_cache = {}                        # 15-min slot -> EUMETSAT cloud mask on the grid (clm_cloud)
+        self._clm_cache = {}                        # image time -> EUMETSAT cloud mask on the grid (clm_cloud, uint8)
         self.extra_verify = []                      # SunVerify(stations_only=True): other station truths (SYNOP)
         self._sid_seen = {}                         # slot -> time.time() its SIDhr file was first listed (_wait_cth)
         self.ir_only = set()                        # slots made from the CTH file alone (DWD's SIDhr late, IR_FALLBACK)
@@ -1132,6 +1174,9 @@ class SunnyDE:
             edge = ((self.grid.lat > lat.max() - m) | (self.grid.lat < lat.min() + m)
                     | (self.grid.lon > lon.max() - m) | (self.grid.lon < lon.min() + m))
             k_ir = np.where(edge, np.nan, k_ir).astype(np.float32)
+            clm = self._clm_near(ts, CLM_GATE_MS) if CLM_GATE else None
+            if clm is not None:  # cold clear ground is no cloud: clear where EUMETSAT's mask says clear (CLM_GATE)
+                k_ir = np.where(np.isfinite(k_ir) & (clm < 0.5), 1.0, k_ir).astype(np.float32)
             low = self.model.field(ts, "low") if self.model and LOWCC_W > 0 else None
             if low is not None:  # fog / low stratus the IR cannot tell from the ground
                 # night and rising sun only: replay 08./09.11. vs the DWD stations, morning MAE +60/+90/+120
@@ -1160,8 +1205,8 @@ class SunnyDE:
             if METAR_FOG_SERVE:
                 k, k_fog = k_fog, None
         if (self.area or {}).get("clm") and not np.isfinite(k).all():  # beyond DWD's area: EUMETSAT's cloud mask
-            t_clm, got = self._clm_cache.get("now", (0, None))
-            if got is not None and abs(ts - t_clm) <= 60 * 60_000:  # the newest one the background thread has
+            got = self._clm_near(ts, 60 * 60_000)
+            if got is not None:
                 k = np.where(np.isfinite(k), k, 1.0 - 0.92 * got).astype(np.float32)
                 if k_fog is not None:
                     k_fog = np.where(np.isfinite(k_fog), k_fog, 1.0 - 0.92 * got).astype(np.float32)
@@ -1171,6 +1216,15 @@ class SunnyDE:
         self._k_low = (ts, k_o) if k_o is not None else None      # for the low-sun shadow
         share = share_from_k(k, e, self.low_f)
         return k, share, self._display(k, e)
+
+    def _clm_near(self, ts, max_ms):
+        """EUMETSAT's cloud mask on the grid (float32 0..1, NaN = no data) from the image nearest the slot ts's scan
+        (slot T ~T+7 min, image C ~C+11 min), at most max_ms away, or None."""
+        t = ts - self.shift_ms
+        with self.lock:
+            near = min(self._clm_cache, key=lambda c: abs(t - c - 4 * 60_000), default=None)
+            got = self._clm_cache.get(near) if near is not None and abs(t - near - 4 * 60_000) <= max_ms else None
+        return None if got is None else np.where(got == 255, np.nan, got / np.float32(254)).astype(np.float32)
 
     def _metar_cap(self, ts):
         """Cap for the IR k from the METAR stations that report fog near the slot ts (1 = none, 0 at the station:
@@ -1674,9 +1728,13 @@ class SunnyDE:
             try:
                 now = int(time.time() * 1000)
                 c = clm_cloud(self.fetch, now)
-                if c is not None:
+                if c is not None and c[3] not in self._clm_cache:
                     grid = self.grid.regrid(c[0], c[1], c[2], sigma=(0.7, 0.7))
-                    self._clm_cache = {"now": (now // 900_000 * 900_000 - 15 * 60_000, grid)}
+                    u8 = np.where(np.isfinite(grid), np.round(np.clip(grid, 0, 1) * 254), 255).astype(np.uint8)
+                    with self.lock:  # by image time, CLM_KEEP_MS (uint8: ~2 MB each instead of ~9)
+                        self._clm_cache[c[3]] = u8
+                        for t in [t for t in self._clm_cache if t < c[3] - CLM_KEEP_MS]:
+                            del self._clm_cache[t]
             except Exception as e:
                 self.log(f"sunny: cloud mask failed: {e}")
             time.sleep(600)
