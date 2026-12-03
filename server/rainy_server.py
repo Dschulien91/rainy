@@ -76,6 +76,13 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+# Local development (RAINY_DEV=1: the rainy-api container on the PC mounts server/ as /app): its measurement rows go to
+# server/verify_log_dev. server/verify_log holds the copies of the PRODUCTION logs that tools/wo_verify*.py score, and
+# the dev container (code of 27.11., left running) appended its own rows to them (03.12.2026: 70 "server-v2.12" rows in
+# fcgrid_20261203.jsonl, obs3km images). Set before the modules below read VERIFY_LOG_DIR at import.
+if os.environ.get("RAINY_DEV") == "1" and "VERIFY_LOG_DIR" not in os.environ:
+    os.environ["VERIFY_LOG_DIR"] = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_log_dev")
+
 import cv2
 import h5py
 import numpy as np
@@ -109,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.34"
+VERSION = "server-v2.35"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -936,6 +943,7 @@ class DeModelArea:
 
 
 OWN_MODEL = os.environ.get("OWN_MODEL") == "1"  # Germany: serve the "model" shadow as own (see OwnNowcast.step)
+MODELA_PURE_MIN = 0.40  # shadow "modela": plain S-PROG instead of the model blend above this verified +60 CSI
 
 
 class OwnNowcast:
@@ -1003,6 +1011,14 @@ class OwnNowcast:
             mh = [g.astype(np.float32) for g in fc]
             mh = blend_new_cells(self.model, self.model.blend(mh, ref, th, rh), ref, th, rh, km_per_px=de.KM_PER_PX)
             modelh = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(mh)}
+        # shadow "modela" (server-v2.35, queue item ma): the model blend only while plain S-PROG does not verify well - in
+        # widespread rain (pure's cell-by-cell CSI at +60 >= MODELA_PURE_MIN over the runs verified in the last 30 min)
+        # pure itself. 03.12.2026: the served blend lost to pure in every hour with pure CSI >= .45 (front 02./03.12.: -.09
+        # .. -.21 at +120) and won in scattered drizzle; offline 30.11.-03.12. (987 runs, +120 >= 0.1 mm/h cell by cell)
+        # own .386, pure .424, this rule .415 (pure picked in 37 % of the runs), +60 equal, 1 mm .191 / .202 / .200.
+        gv = globals().get("GRID_VERIFY")
+        pv = gv.recent_csi("pure", 60, ref - 30 * 60_000) if gv is not None else None
+        modela = grids if pv is not None and pv >= MODELA_PURE_MIN else model
         dwd_new = self._dwd_new_cells(ref)  # takes de.lock itself: not inside the block below
         with de.lock:
             if de.ref == ref:
@@ -1012,6 +1028,7 @@ class OwnNowcast:
                 de.set_own(ref, model if OWN_MODEL else grids)
                 # scored by fcverify only; dwdnew = DWD's own forecast plus the model's new showers in the 2nd hour
                 de.fc_shadow = {"model": model, "pure": grids, "dwdnew": dwd_new, "cells": cells, "sprog0": sprog0,
+                                "modela": modela,
                                 **({"modelh": modelh} if modelh else {})}
         self.done = ref
         log(f"[{datetime.now():%H:%M:%S}] own nowcast: run {datetime.fromtimestamp(ref / 1000, timezone.utc):%H:%M}Z in {time.time() - started:.0f}s")

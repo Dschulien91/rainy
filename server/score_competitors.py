@@ -188,7 +188,7 @@ def truth_na(keys):
                 r = json.loads(line)
             except ValueError:
                 continue
-            if r["id"] in want and SINCE - 3600_000 <= r["t"] <= UNTIL + 4 * 3600_000:
+            if r["id"] in want and SINCE - 3600_000 <= r["t"] <= UNTIL + 4 * 3600_000 and gauge_qc.metar_hourly(r["t"]):
                 rows.append((r["id"], r["t"], r["mm"]))
         bad = gauge_qc.stuck_gauges(rows)  # a stuck gauge's repeating values (gauge_qc.py, 02.12.2026: K2W6)
         for sid, t, mm in rows:

@@ -51,7 +51,8 @@ for fp in glob.glob(os.path.join(LOG, "metar", "*.jsonl")):
     for line in open(fp):
         r = json.loads(line)
         # > 100 mm in an hour = a broken gauge's sentinel (Canada SWOB, stored before server-v1.67)
-        if since <= r["t"] <= now - 30 * 60_000 and r["id"] in idx and 0 <= r["mm"] <= 100:
+        if (since <= r["t"] <= now - 30 * 60_000 and r["id"] in idx and 0 <= r["mm"] <= 100
+                and gauge_qc.metar_hourly(r["t"])):  # not a 20-minute station's part-hour report (server-v2.35)
             rows.append((r["id"], r["t"], r["mm"]))
     bad = gauge_qc.stuck_gauges(rows)  # stuck gauges (gauge_qc.py, server-v2.29)
     truth += [(idx[sid], t, mm) for sid, t, mm in rows if sid not in bad]

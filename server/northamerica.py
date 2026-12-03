@@ -129,6 +129,7 @@ def metar_rows(raw):
     routine report (hundredths of an inch); without it the sensor measured nothing ("PNO" = sensor out: skipped).
     The cache holds each station's newest report only: the server reads it every 10 minutes and keeps them."""
     import csv
+    import gauge_qc
     text = gzip.decompress(raw).decode("utf-8", "replace").splitlines()
     rows = list(csv.reader(text))
     if not rows or rows[0][0] != "raw_text":
@@ -147,6 +148,8 @@ def metar_rows(raw):
         m = re.search(r" P(\d{4})\b", raw_text.split(" RMK ", 1)[1] if " RMK " in raw_text else "")
         mm = int(m.group(1)) * 0.254 if m else 0.0
         t = int(datetime.strptime(obs[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+        if not gauge_qc.metar_hourly(t):  # a 20-minute station's :15 / :35 report: part of an hour (gauge_qc.py)
+            continue
         yield sid, lat, lon, t, mm
 
 

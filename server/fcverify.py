@@ -13,6 +13,7 @@ Rows also carry "v" (the server version that made the forecast) and "seen" (when
 was seen - ref old at that moment). Forecasts waiting for their truth are kept on disk (Pending), so a restart loses
 nothing. Each run's timeline is handed to monitor.timeline (jumps between the steps a user would see).
 """
+import collections
 import itertools
 import json
 import os
@@ -130,6 +131,34 @@ class GridVerify:
         self.shape = (de.nx // DOWN, de.ny // DOWN)  # cv2 (w, h)
         self.mask = None   # area the map shows, downsampled
         self.saved = set() # analyses already on disk (_save_obs)
+        # (valid, variant, lead, wet truth cells, st0.1) of the rows written lately, for recent_csi (server-v2.35)
+        self.recent = collections.deque(maxlen=6000)
+        self._load_recent()
+
+    def _load_recent(self, hours=3):
+        """Fill recent from the rows written in the last hours (fcgrid of today and yesterday): a restart must not leave
+        recent_csi blind until the first +60 rows are verified again."""
+        now = time.time() * 1000
+        for back in (1, 0):
+            day = datetime.fromtimestamp(now / 1000 - back * 86400, timezone.utc).strftime("%Y%m%d")
+            try:
+                with open(os.path.join(LOG_DIR, f"fcgrid_{day}.jsonl")) as f:
+                    for line in f:
+                        try:
+                            r = json.loads(line)
+                        except ValueError:
+                            continue
+                        if r.get("valid", 0) > now - hours * 3600_000 and "obs0.1" in r and "st0.1" in r:
+                            self.recent.append((r["valid"], r["variant"], r["lead"], r["obs0.1"], r["st0.1"]))
+            except OSError:
+                pass
+
+    def recent_csi(self, variant, lead, since, min_obs=200):
+        """Mean cell-by-cell CSI (>= 0.1 mm/h) of variant at lead over the runs verified here with a valid time after
+        since (ms) and >= min_obs wet truth cells; None without any. Read by rainy_server's shadow "modela"."""
+        v = [s[0] / max(1, sum(s)) for t, var, ld, o, s in list(self.recent)
+             if var == variant and ld == lead and t > since and o >= min_obs]
+        return sum(v) / len(v) if v else None
 
     def step(self):
         de = self.de
@@ -194,6 +223,8 @@ class GridVerify:
                     row[f"pers{th}"] = list(_counts(p["g"] >= th, o, self.mask))
                     row[f"pst{th}"] = list(_counts(p["g"] >= th, o, self.mask, tol=False))
             lines.append(row)
+            if "obs0.1" in row:
+                self.recent.append((valid, variant, lead, row["obs0.1"], row["st0.1"]))
         self._save_obs(obs)
         if lines:
             os.makedirs(LOG_DIR, exist_ok=True)

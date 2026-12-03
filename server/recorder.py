@@ -179,7 +179,8 @@ class Recorder:
         shadow = getattr(de, "fc_shadow", None) or {}
         # since server-v1.90 also "pure" (plain S-PROG): the old method once "model" is served as own (OWN_MODEL=1)
         # since server-v2.24 also "modelh" ("model" from the weather model's hourly sums, finer than its 15-min ones)
-        gshadows = [k for k in ("model", "pure", "modelh") if have_own and shadow.get(k)]
+        # since server-v2.35 also "modela" (the model blend only while plain S-PROG does not verify well)
+        gshadows = [k for k in ("model", "pure", "modelh", "modela") if have_own and shadow.get(k)]
         gvals = {k: [] for k in gshadows}
         eu = self.mosaic.regions["eu"]
         raw = getattr(eu, "fc_raw", None) or {}

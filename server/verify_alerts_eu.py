@@ -66,6 +66,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_national_gauges as cng  # noqa: E402
+import gauge_qc  # noqa: E402
 from alerts import MIN_STEPS, P_START  # noqa: E402
 
 # the same buckets and window as verify_alerts.py (copied: importing it pulls score.py / recorder.py)
@@ -223,7 +224,8 @@ def main():
                     except ValueError:
                         continue
                     k = idx.get(r.get("id"))
-                    if k is not None and t0 <= r["t"] <= t1 and r.get("mm") is not None:
+                    if (k is not None and t0 <= r["t"] <= t1 and r.get("mm") is not None
+                            and gauge_qc.metar_hourly(r["t"])):  # not a part-hour report (server-v2.35)
                         ser.setdefault(k, {})[int(r["t"])] = float(r["mm"])
         for k, d in ser.items():
             e = np.array(sorted(d), np.int64)
