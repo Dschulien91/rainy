@@ -83,6 +83,7 @@ services:
       ORO: "0"
       PRERENDER: "0"
       EU_MODELS: icon_eu
+      SUNNY_KEEP: "1"           # sunny Europe serves "keep" - small clouds stay on the map (03.12.2026, 5 daylight days: grid +120 CSI .80 vs .78, FSS w15 .871 vs .859, eusd/eusy/DE stations better; the forecast served before stays scored as "satblur"; roll back = remove this line)
       OPENMETEO_URL: http://openmeteo:8080
       MODEL_LOG_DIR: /app/model_log
       VERIFY_LOG_DIR: /app/verify_log

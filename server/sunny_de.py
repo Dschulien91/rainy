@@ -172,7 +172,13 @@ FSS_N = (3, 7, 15)
 # .201/.230/.261), broken-cloud bias +.08, grid CSI .86/.78/.71 (.84/.77/.70). Judge live (with the model blend on top,
 # as served) after >= 5 daylight days: score_sun.py sat keep satadv sharp shblur pers --hours 120 --broken
 KEEP_A = 0.75
-SCORE_ELEV = 5.0               # daytime only
+# SUNNY_KEEP=1 SERVES "keep" (server-v2.34, 03.12.2026, api-eu first: 5 daylight days of fixed truth 28.11.-02.12., grid
+# +120 CSI .80 vs .78, FSS w15 .871 vs .859, eusd / eusy / DE stations better, AT/CH stations -.001..-.01 where the
+# analysis reads snow as cloud): every step's share AND map value are the keep mix (the map from the shares at
+# DISP_ELEV, mixed alike); the forecast served before (blurred k, + the model blend with SUNNY_NWP) stays scored as
+# "satblur". Roll back = remove SUNNY_KEEP from the service's environment.
+SUNNY_KEEP = os.environ.get("SUNNY_KEEP", "0") == "1"
+SCORE_ELEV = 5.0              # daytime only
 MIN_PX = 300                   # fewer daytime pixels: no grid line
 SUNNY = 0.5                    # "sunny" = share >= 0.5
 # The night map (server-v2.32). On 03.12.2026 the Po valley showed overcast all night under a clear sky (CLM_GATE).
@@ -1336,9 +1342,22 @@ class SunnyDE:
         """Cloud value for the map: the sun share k gives with the sun at least DISP_ELEV high (= the share by day, the
         clouds at a low sun and at night: no fading to grey towards sunset, no seam at the terminator); encoded so that
         the app's sunShare() returns that share."""
-        s = np.nan_to_num(share_from_k(k, np.maximum(e, DISP_ELEV), self.low_f))
-        v = np.clip(0.05 + 0.8 * (1.0 - s), 0, 1) * 254
+        return self._display_share(share_from_k(k, np.maximum(e, DISP_ELEV), self.low_f), k)
+
+    @staticmethod
+    def _display_share(s, k):
+        """Map value of the share s (computed with the sun at least DISP_ELEV high); 255 (no data) where k is NaN."""
+        v = np.clip(0.05 + 0.8 * (1.0 - np.nan_to_num(s)), 0, 1) * 254
         return np.where(np.isfinite(k), v, 255).astype(np.uint8)
+
+    def _keep_mix(self, sh, sig, mq, w, e):
+        """"keep": (1 - KEEP_A) x the share sh blurred with sig + KEEP_A x sh (the moved, never blurred share), the
+        quantile-mapped model k mq on top with weight w (None / 0: none)."""
+        kp = np.where(np.isfinite(sh), (1 - KEEP_A) * cv2.GaussianBlur(fill_nan(sh), (0, 0), sig) + KEEP_A * sh, np.nan)
+        if mq is not None and w > 0:
+            ok = np.isfinite(mq) & np.isfinite(kp)
+            kp = np.where(ok, (1 - w) * kp + w * share_from_k(mq, e, self.low_f), kp)
+        return kp.astype(np.float32)
 
     # ---------- forecast ----------
     def _motion(self, k0, k1, dt_min):
@@ -1368,7 +1387,7 @@ class SunnyDE:
         base_o = fill_nan(ko[1]) if ko is not None and ko[0] == ref else None  # low-sun shadow (low_f_shadow)
         lowf = f"lowf{int(round(10 * self.low_f_shadow)):02d}"
         out = {"sat": {}, "satold": {}, "sharp": {}, "kpers": {}, "pers": {}, "model": {}, "nwp": {}, "shblur": {},
-               "model90": {}, "satnwp": {}, "satadv": {}, "metfog": {}, lowf: {}, "satkp": {}, "keep": {}}
+               "model90": {}, "satnwp": {}, "satadv": {}, "metfog": {}, lowf: {}, "satkp": {}, "keep": {}, "satblur": {}}
         disp = {}
         qm, skill = self._nwp_qm(ref, k1)  # the model's k -> the satellite's distribution at ref; weight factor
         for lead in FC_LEADS:
@@ -1381,7 +1400,7 @@ class SunnyDE:
             else:
                 kk, kn = base.copy(), known
             kold = ksharp = None
-            if lead in LEADS:  # shadow "sharp": moved, never blurred (15.11.2026, user: "Schaefchenwolken can stay all
+            if lead in LEADS or SUNNY_KEEP:  # shadow "sharp": moved, never blurred (15.11.2026, user: "Schaefchenwolken can stay all
                 # day, but our forecast blurs small clouds away" - does keeping the pattern score better at the stations,
                 # above all in broken cloud? score_sun.py sat sharp ... --broken)
                 ksharp = np.where(kn > 0.5, kk, np.nan).astype(np.float32)
@@ -1410,6 +1429,13 @@ class SunnyDE:
                     if SUNNY_NWP:  # served: the share as blended, the map from the k blended alike
                         out["sat"][ts] = sn
                         disp[ts] = self._display(np.where(ok, (1 - w) * kk + w * mq, kk).astype(np.float32), e)
+            if SUNNY_KEEP:  # served "keep" (see SUNNY_KEEP): the share and the map value of every step
+                if lead in LEADS:
+                    out["satblur"][ts] = out["sat"][ts]  # as served before: blurred k (+ the model blend with SUNNY_NWP)
+                bw = mq if SUNNY_NWP and w > 0 else None
+                out["sat"][ts] = self._keep_mix(share_from_k(ksharp, e, self.low_f), sig, bw, w, e)
+                ed = np.maximum(e, DISP_ELEV)
+                disp[ts] = self._display_share(self._keep_mix(share_from_k(ksharp, ed, self.low_f), sig, bw, w, ed), ksharp)
             if lead in LEADS:  # shadows only where they are scored
                 # shadow "satkp" (22.11.2026): as served, but the satellite part mixes the moved k with the k that stays
                 # where it is (share KP_W120 at +120, from KP_START) - in daytime showers the clouds grow and decay in

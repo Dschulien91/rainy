@@ -85,7 +85,7 @@ JOBS = [
     ("sunny Deutschland: kleine Wolken (sat = ausgeliefert, keep = Test seit v2.22: behält drei Viertel der kleinen Wolken, sharp = nur verschoben, nie weichgezeichnet, shblur = Anteil statt Wolke weichgezeichnet; kept = wie viel kleine Wolken die Vorhersage noch zeigt, corr = wie viel davon am richtigen Ort, best = wie viel davon man behalten sollte; FSS seit v2.23 = Kartentest, der Weichzeichnen nicht belohnt)",
      ["score_sun.py", "sat", "keep", "sharp", "shblur", "pers", "--broken"]),
     ("sunny Europa", ["score_sun.py", "sat", "pers", "kpers", "nwp", "--prefix", "eu"]),
-    ("sunny Europa: Varianten im Test (keep = behält kleine Wolken, seit v2.22; FSS = fairer Kartentest, seit v2.23)", ["score_sun.py", "sat", "keep", "sharp", "shblur", "satnwp", "lowf10", "metfog", "--prefix", "eu", "--broken"]),
+    ("sunny Europa: Varianten im Test (sat = ausgeliefert, seit v2.34 = keep, behält kleine Wolken; satblur = bis v2.33 ausgeliefert; FSS = fairer Kartentest, seit v2.23)", ["score_sun.py", "sat", "satblur", "keep", "sharp", "shblur", "satnwp", "lowf10", "metfog", "--prefix", "eu", "--broken"]),
     # server-v2.32 (03.12.2026, the user: Piacenza clear, sunny overcast - the Po valley's night map had been wrong for
     # days and nothing measured it; the grid and station rows are daytime only): the night map at sunrise / sunset
     ("sunny nachts: Karte vor Sonnenaufgang / nach Sonnenuntergang gegen die Sonne kurz danach / davor (richtig = Anteil richtig 'sonnig oder nicht'; gezeigt/echt = sonnige Fläche, unter 1 = nachts zu wolkig)",
