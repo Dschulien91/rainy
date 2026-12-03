@@ -175,6 +175,17 @@ KEEP_A = 0.75
 SCORE_ELEV = 5.0               # daytime only
 MIN_PX = 300                   # fewer daytime pixels: no grid line
 SUNNY = 0.5                    # "sunny" = share >= 0.5
+# The night map (server-v2.32). On 03.12.2026 the Po valley showed overcast all night under a clear sky (CLM_GATE).
+# Nothing measured it, because the grid and station rows are daytime only. Now, where the sun has just reached
+# NIGHT_TRUTH_ELEV, the map shown at the last slot with the sun below SUN_ELEV (at most NIGHT_MAX_MS earlier) is checked
+# against the sun share now. At sunset it is the other way round: the first night slot against the last one with the
+# sun >= NIGHT_TRUTH_ELEV. "Sunny" means a share >= SUNNY. One row per new image and kind (rise / set), with
+# NIGHT_BOXES regions in "by": <prefix>sunnight_<day>.jsonl, summed up by score_night.py.
+NIGHT_TRUTH_ELEV = 10.0
+NIGHT_MAX_MS = 120 * 60_000
+NIGHT_BOXES = {"po": (44.3, 46.0, 7.3, 12.8), "de": (47.3, 55.0, 6.0, 15.0), "fr": (43.0, 50.0, -2.0, 7.0),
+               "ib": (36.5, 43.5, -9.0, 3.0), "pl": (49.5, 54.5, 15.0, 24.0), "uk": (50.0, 58.5, -8.0, 2.0),
+               "alps": (45.8, 47.8, 6.0, 15.0)}  # lat min, lat max, lon min, lon max
 STATION_WAIT_MS = 4 * 3600_000 # station values are 20-110 min behind; give up on a forecast after this
 STATION_LAG_MS = 10 * 60_000   # SD_10 stamped T covers (T-10, T]; the satellite slot S scans Germany ~S+5..S+9
 # Bad slots: now and then one SIDhr file shows sun almost everywhere (08.11. 14:50Z: DNI > 120 W/m2 on 91 % of Germany,
@@ -948,6 +959,63 @@ class SunVerify:
                 pass
         if not self.stations_only:
             self._timeline(ref)
+            try:
+                self._night(ref)
+            except Exception as e:
+                self.log(f"sunny night check failed: {e}")
+
+    def _night(self, ref):
+        """The night map at sunrise and sunset against the sun share once the sun is up (NIGHT_TRUTH_ELEV), on every
+        2nd pixel: one row per kind for the new image ref."""
+        sun = self.sun
+        with sun.lock:
+            times = sorted(t for t in sun.obs if ref - NIGHT_MAX_MS <= t <= ref and t in sun.disp)
+            obs = {t: sun.obs[t][::2, ::2] for t in times}
+            disp = {t: sun.disp[t][::2, ::2] for t in times}
+        if len(times) < 2 or times[-1] != ref:
+            return
+        lat, lon = sun.grid.lat[::2, ::2], sun.grid.lon[::2, ::2]
+        inside = sun.inside()[::2, ::2] > 0.5
+        elev = lambda t: sun_elevation(t - sun.shift_ms, lat, lon)
+        # the shown share (SunnyDE._display)
+        shown = lambda d: np.where(d == 255, np.nan, 1.0 - (d.astype(np.float32) / 254 - 0.05) / 0.8)
+        e_now, e_prev = elev(ref), elev(ref - STEP_MS)
+        older = {}  # slot -> elevation, computed once for both kinds
+        rows = []
+        for kind in ("rise", "set"):
+            if kind == "rise":  # the sun has just reached NIGHT_TRUTH_ELEV: the last night map before it
+                band = inside & (e_now >= NIGHT_TRUTH_ELEV) & (e_prev < NIGHT_TRUTH_ELEV)
+            else:               # the sun has just set: the last sun share before it
+                band = inside & (e_now < SUN_ELEV) & (e_prev >= SUN_ELEV)
+            if band.sum() < 50:
+                continue
+            other, left = np.full(lat.shape, np.nan, np.float32), band.copy()
+            for t in reversed(times[:-1]):
+                if not left.any():
+                    break
+                e = older.get(t)
+                if e is None:
+                    e = older[t] = elev(t)
+                m = left & ((e < SUN_ELEV) if kind == "rise" else (e >= NIGHT_TRUTH_ELEV))
+                if m.any():
+                    src = shown(disp[t]) if kind == "rise" else obs[t].astype(np.float32)
+                    other[m] = src[m]
+                    left &= ~m
+            pred, truth = ((other, obs[ref].astype(np.float32)) if kind == "rise"
+                           else (shown(disp[ref]), other))
+            ok = band & np.isfinite(pred) & np.isfinite(truth)
+            n = int(ok.sum())
+            if n < 50:
+                continue
+            p, o = pred >= SUNNY, truth >= SUNNY
+            row = {"kind": kind, "valid": ref, "v": monitor.TAG, "n": n, "ok": int((ok & (p == o)).sum()),
+                   "obs": int((ok & o).sum()), "fcn": int((ok & p).sum()), "by": {}}
+            for name, (a, b, c, d) in NIGHT_BOXES.items():
+                m = ok & (lat >= a) & (lat <= b) & (lon >= c) & (lon <= d)
+                if m.any():
+                    row["by"][name] = [int(m.sum()), int((m & (p == o)).sum()), int((m & o).sum()), int((m & p).sum())]
+            rows.append(row)
+        self._write(self.prefix + "sunnight", rows)
 
     def _timeline(self, ref):
         """The run's map frames (last hour + forecast) as the app draws them, step by step: monitor.timeline."""

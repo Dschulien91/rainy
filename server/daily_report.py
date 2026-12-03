@@ -86,6 +86,12 @@ JOBS = [
      ["score_sun.py", "sat", "keep", "sharp", "shblur", "pers", "--broken"]),
     ("sunny Europa", ["score_sun.py", "sat", "pers", "kpers", "nwp", "--prefix", "eu"]),
     ("sunny Europa: Varianten im Test (keep = behält kleine Wolken, seit v2.22; FSS = fairer Kartentest, seit v2.23)", ["score_sun.py", "sat", "keep", "sharp", "shblur", "satnwp", "lowf10", "metfog", "--prefix", "eu", "--broken"]),
+    # server-v2.32 (03.12.2026, the user: Piacenza clear, sunny overcast - the Po valley's night map had been wrong for
+    # days and nothing measured it; the grid and station rows are daytime only): the night map at sunrise / sunset
+    ("sunny nachts: Karte vor Sonnenaufgang / nach Sonnenuntergang gegen die Sonne kurz danach / davor (richtig = Anteil richtig 'sonnig oder nicht'; gezeigt/echt = sonnige Fläche, unter 1 = nachts zu wolkig)",
+     ["score_night.py"]),
+    ("sunny Europa nachts, dasselbe je Gebiet (po = Po-Ebene, de, fr, ib = Iberien, pl, uk, alps; seit v2.31 prüft die EUMETSAT-Wolkenmaske die DWD-Wolkenhöhen)",
+     ["score_night.py", "--prefix", "eu"]),
     ("Sprünge auf der Zeitachse (was man beim Verschieben sieht)", ["score_jumps.py"]),
     # app v1.64 / server-v2.14: the weather models behind the 24 h / 3-day / 7-day strips at METAR stations
     ("Wettermodelle gegen Messwerte (24 Stunden, 3 Tage, 7 Tage; app = was die App zeigt; < = kleinster Temperaturfehler; POD = Regen erkannt, FAR = Fehlalarme)",
