@@ -429,11 +429,11 @@ KEEP_RUNS = 3  # runs (10 min apart) whose map frames stay available for tile ke
 _ex, _ey = merc(np.array([-25.0, 32.0]), np.array([35.6, 66.8]))
 EUROPE = {"bbox": (float(_ex[0]), float(_ey[0]), float(_ex[1]), float(_ey[1])), "cell": 4000.0,
           "model": {"lats": (36.0, 59.5), "lons": (-12.0, 25.5), "deg": 0.25, "models": "icon_eu",
-                    "low_models": "icon_seamless"}, "prefix": "eu", "clm": True}
+                    "low_models": "icon_seamless"}, "prefix": "eu", "clm": True}  # low cloud: see CLM_GATE (v2.37)
 CLM_WMS = "https://view.eumetsat.int/geoserver/wms"   # EUMETView, public (no account), PNG maps of MSG products
 CLM_CAPS = "https://view.eumetsat.int/geoserver/msg_fes/clm/ows?service=WMS&version=1.3.0&request=GetCapabilities"
 CLM_BOX, CLM_DEG = (-25.0, 35.5, 32.0, 67.5), 0.04     # lon0, lat0, lon1, lat1
-# The cloud mask also checks DWD's cloud tops (server-v2.31, Europe instance). CTHin...nEU is a one-channel product
+# The cloud mask also checks DWD's cloud tops (server-v2.31, Europe instance; Germany from v2.37). CTHin...nEU is a one-channel product
 # ("cloud_top_height_FCI_IR10.5"): it reads cold clear ground at night as a cloud and puts the top where the
 # temperature profile is as cold. Po valley 03.12.2026 night: CTH 4.5-5 km on 85 % of the valley; EUMETSAT's
 # multi-channel mask 91 % clear; the airports' ceilometers NCD; the first sun's DNI 1.8-2.7x clear sky at Piacenza,
@@ -453,6 +453,22 @@ CLM_BOX, CLM_DEG = (-25.0, 35.5, 32.0, 67.5), 0.04     # lon0, lat0, lon1, lat1
 #   Po      rise .761 / .657 / .795   set .727 / .855 / .860
 #   Germany rise .913 / .936 / .915   set .819 / .844 / .845   Poland .597 / .634 / .588, .689 / .698 / .686
 # Served now: Europe rise .713 -> .750, set .751 -> .788; Po .245 -> .795, .155 -> .860.
+# server-v2.37 (04.12.2026): icon_seamless alone, the gate in Germany too, the fog cap also at dusk. The first live
+# sunset rows (03.12.) showed the night map far too sunny where low stratus lay (Poland: sunny area x13, Germany x2.5):
+# the mask misses stratus at night, DWD's CTH reads it as clear (below CTH0), and the cap was off at dusk. Against the
+# airports (METAR_NIGHT; replay 02.12. 12Z - 04.12. 07:30Z, 763 stations, 38911 night reports, balanced accuracy, low
+# cloud hit / clear hit), the "both models" rule missed much of the stratus:
+#   Europe  served .697 (.70 / .70)  ->  gate + icon_seamless cap, also at dusk  .738 (.80 / .68)
+#           dusk .731 -> .758, night .687 -> .730, dawn .708 -> .751
+#   Germany .515 -> .586 (the Germany instance, no gate: .556)  France .521 -> .568  UK .781 -> .818  Alps .580 -> .675
+#   Poland .829 -> .838  Iberia .615 -> .614  Po .512 -> .512 (both miss the Po airports' fog: cloud hit .04)
+# Sunrise / sunset against the sun (as above), the lower of both -> icon_seamless alone: Europe 03.12. rise .738 -> .748,
+# 01. / 02. / 03.12. set +.002 / +.002 / +.001 (02.12. rise +.003); Po -.015 / -.138 (02.12. rise: ICON-D2's false
+# fog), sets -.012 / 0 / -.004. Germany box with the gate, Germany instance (cth + ICON-D2) -> gated: rise 02. / 03.12.
+# .924 -> .936, .896 -> .908, set 01. / 02. / 03.12. .777 -> .783, .893 -> .904, .943 -> .936, airports .556 -> .586.
+# Tried and left out: the last daylight k held into the night for 6 h (-.002 on top; dusk +.002, UK -.016), and a fog
+# signal of EUMETSAT's Fog / Low Clouds RGB (BTD 10.8 - 3.9 >= 2..4 K as cloud: low cloud hit up to .96 but clear hit
+# .23 - .46; as a veto of the model fog where BTD < 0.5..2 K: -.001 .. -.002).
 CLM_GATE = os.environ.get("SUNNY_CLM_GATE", "1") != "0"
 CLM_GATE_MS = 20 * 60_000      # the mask image nearest the slot's scan (slot T ~T+7 min, mask image C ~C+11), at most
 CLM_KEEP_MS = OBS_KEEP_MS      # mask images kept for late slots
@@ -548,7 +564,7 @@ class SunModel:
 
     def __init__(self, grid, url, available, log, lats=(46.0, 56.0), lons=(2.0, 19.0), deg=MODEL_DEG, models=None,
                  low_models=None):
-        """low_models: further Open-Meteo models for the low cloud cover; the fog cap takes the lowest (see CLM_GATE)."""
+        """low_models: Open-Meteo models for the low cloud cover in place of models' (the fog cap, see CLM_GATE)."""
         self.grid, self.url, self.available, self.log = grid, url, available, log
         self.deg, self.models, self.low_models = deg, models, low_models
         self.lock = threading.Lock()
@@ -617,8 +633,9 @@ class SunModel:
                     d2 = json.loads(r.read())
                 for j, e in enumerate(d2 if isinstance(d2, list) else [d2]):
                     v2 = [np.nan if v is None else v / 100.0 for v in e["hourly"]["cloud_cover_low"]]
-                    if len(v2) == len(low_times):  # the lowest of the models (NaN: the other one)
-                        low[:, i + j] = np.fmin(low[:, i + j], np.array(v2, np.float32))
+                    if len(v2) == len(low_times):  # these models' (NaN: models')
+                        v2 = np.array(v2, np.float32)
+                        low[:, i + j] = np.where(np.isfinite(v2), v2, low[:, i + j])
         share = np.full((len(times), len(self.lats) * len(self.lons)), np.nan, np.float32)
         share[:, self.points] = vals
         share = share.reshape(len(times), len(self.lats), len(self.lons))
@@ -1325,9 +1342,11 @@ class SunnyDE:
                 k_ir = np.where(np.isfinite(k_ir) & (clm < 0.5), 1.0, k_ir).astype(np.float32)
             low = self.model.field(ts, "low") if self.model and LOWCC_W > 0 else None
             if low is not None:  # fog / low stratus the IR cannot tell from the ground
-                # night and rising sun only: replay 08./09.11. vs the DWD stations, morning MAE +60/+90/+120
-                # .102/.110/.124 -> .078/.084/.086, midday unchanged, but evening +10 .099 -> .127 (sunset: no fog cap)
-                fog_time = (e < 0) | (self.elev(ts + 1_800_000) > e) | (sid_data is None)  # IR alone: no DNI sees the fog
+                # night and rising sun: replay 08./09.11. vs the DWD stations, morning MAE +60/+90/+120
+                # .102/.110/.124 -> .078/.084/.086, midday unchanged, but evening +10 .099 -> .127: no cap in the
+                # evening blend (sun 3-8 deg). Below SUN_ELEV at dusk it caps too (v2.37, see CLM_GATE: airports
+                # dusk +.007, the live sunset rows of 03.12. far too sunny without it)
+                fog_time = (e < SUN_ELEV) | (self.elev(ts + 1_800_000) > e) | (sid_data is None)  # IR alone
                 cap = np.clip(1.0 - LOWCC_W * np.nan_to_num(low), 0.0, 1.0)  # no cap outside the model's box
                 k_ir = np.where(fog_time, np.minimum(k_ir, cap), k_ir).astype(np.float32)
         k_ir_o = k_ir  # the low-sun shadow keeps the IR k as it was
@@ -1923,7 +1942,8 @@ class SunnyDE:
         if (self.area or {}).get("clm"):
             threading.Thread(target=self.clm_loop, daemon=True).start()
             threading.Thread(target=self.metar_loop, daemon=True).start()
-        elif self.area is None:  # Germany: the METARs for the night check only (METAR_NIGHT), no fog cap
+        elif self.area is None:  # Germany: the mask for CLM_GATE (v2.37, no fill: DWD covers it all), the METARs for
+            threading.Thread(target=self.clm_loop, daemon=True).start()  # the night check only (no fog cap)
             threading.Thread(target=self.metar_loop, kwargs={"fog": False}, daemon=True).start()
         if self.stations:
             threading.Thread(target=self.stations.loop, daemon=True).start()
