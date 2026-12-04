@@ -493,6 +493,13 @@ CLM_GATE = os.environ.get("SUNNY_CLM_GATE", "1") != "0"
 CLM_GATE_MS = 20 * 60_000      # the mask image nearest the slot's scan (slot T ~T+7 min, mask image C ~C+11), at most
 CLM_KEEP_MS = OBS_KEEP_MS      # mask images kept for late slots
 CLM_EVERY_S = 180              # image T is listed ~T+18 min: in the cache by ~T+21
+# Without a mask the gate was skipped, and DWD's false cloud over cold clear ground came back for that one slot: a
+# large cloud for one frame (04.12.2026 21:10Z over the Baltic states, slot taken right after a restart with the mask
+# cache still empty - the user had seen such a cloud over Austria at ~20:57Z). Now an older mask (up to CLM_STALE_MS;
+# a 15 / 30 min older one scored as well at sunset, see CLM_GATE) is used before none, and after a start the slot loop
+# waits for the first mask and the weather model's low cloud (READY_WAIT_S; without the model there is no fog cap).
+CLM_STALE_MS = 75 * 60_000
+READY_WAIT_S = (150, 360)      # at most: the mask, the model
 
 
 def clm_latest(fetch):
@@ -1386,6 +1393,8 @@ class SunnyDE:
                     | (self.grid.lon > lon.max() - m) | (self.grid.lon < lon.min() + m))
             k_ir = np.where(edge, np.nan, k_ir).astype(np.float32)
             clm = self._clm_near(ts, CLM_GATE_MS) if CLM_GATE else None
+            if clm is None and CLM_GATE:  # an older mask rather than none (CLM_STALE_MS)
+                clm = self._clm_near(ts, CLM_STALE_MS)
             if clm is not None:  # cold clear ground is no cloud: clear where EUMETSAT's mask says clear (CLM_GATE)
                 k_ir = np.where(np.isfinite(k_ir) & (clm < 0.5), 1.0, k_ir).astype(np.float32)
                 diag["mask"] = clear(k_ir)
@@ -2007,6 +2016,19 @@ class SunnyDE:
                 self.log(f"sunny extra verify ({ev.prefix}) failed: {e}")
         return g, s
 
+    def _wait_ready(self):
+        """After a start: wait (READY_WAIT_S at most) for the first cloud mask and the model's low cloud, so the first
+        slots are not made without the gate or the fog cap (CLM_STALE_MS)."""
+        t0 = time.time()
+        if CLM_GATE and ((self.area or {}).get("clm") or self.area is None):
+            while not self._clm_cache and time.time() - t0 < READY_WAIT_S[0]:
+                time.sleep(5)
+        if self.model and LOWCC_W > 0:
+            while self.model.low is None and time.time() - t0 < READY_WAIT_S[1]:
+                time.sleep(5)
+        self.log(f"sunny: ready after {time.time() - t0:.0f}s (mask {'yes' if self._clm_cache else 'no'}, "
+                 f"model {'yes' if self.model and self.model.low is not None else 'no'})")
+
     def clm_loop(self):
         """EUMETSAT's cloud mask (CLM_GATE, and beyond DWD's area), fetched in the background every CLM_EVERY_S - never
         in the slot loop: on 15.11.2026 EUMETView answered HTTP 500 after 20 s, and fetching it per slot (up to four
@@ -2045,6 +2067,7 @@ class SunnyDE:
             threading.Thread(target=self.stations.loop, daemon=True).start()
         if self.model:
             threading.Thread(target=self.model_loop, daemon=True).start()
+        self._wait_ready()
         while True:
             started = time.time()
             try:
