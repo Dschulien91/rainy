@@ -130,7 +130,8 @@ def score_rain(hours):
                 fc = np.interp([t - 7.5 * 60_000, t - 2.5 * 60_000], ts, series).mean()
                 preds = [("rainy", fc), ("persist", at_issue)]
                 # own: our own forecast; shadows: Europe composite only; the same without the model's new cells
-                for name in ("own", "model", "pure", "modelh", "opera", "noblend"):
+                # "modela" (server-v2.35) was recorded but never read here until v2.39: its daily report section was empty
+                for name in ("own", "model", "pure", "modelh", "modela", "opera", "noblend"):
                     if name in r:
                         v = np.interp([t - 7.5 * 60_000, t - 2.5 * 60_000], ts, r[name][:, j]).mean()
                         if not math.isnan(v):
@@ -146,7 +147,7 @@ def score_rain(hours):
                         e[0] += wo and wf; e[1] += wo and not wf; e[2] += wf and not wo
     print("REGEN  (CSI / POD / FAR)")
     for th in ("nass", ">=1mm/h"):
-        for k in ("rainy", "own", "model", "pure", "modelh", "opera", "noblend", "persist"):
+        for k in ("rainy", "own", "model", "pure", "modelh", "modela", "opera", "noblend", "persist"):
             # a shadow that was never wet was not recorded (zeros); the served forecasts and persistence always show,
             # so a dry day reads "Regenfälle 0" and missed rain shows as POD 0 (29.11.2026: the 28.11. report had an
             # empty section - every forecast dry, so nothing was printed at all)

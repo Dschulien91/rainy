@@ -80,7 +80,7 @@ JOBS = [
     ("Dasselbe mit unserem eigenen Europa-Bild (Standard in der App, an Regenmessern angeglichen)",
      ["eun:score_inca.py"]),
     ("sunny Deutschland", ["score_sun.py", "sat", "pers", "kpers", "nwp"]),
-    ("sunny Deutschland: Varianten im Test (sat = ausgeliefert mit Modell-Blend seit v1.84, satadv = reine Verschiebung)", ["score_sun.py", "sat", "satkp", "satadv", "lowf03", "kpers"]),
+    ("sunny Deutschland: Varianten im Test (sat = ausgeliefert mit Modell-Blend seit v1.84, seit v2.39 = satkp: ein Teil der Wolken bleibt am Ort; satmv = bis v2.38 ausgeliefert, nur verschoben; satadv = reine Verschiebung)", ["score_sun.py", "sat", "satmv", "satkp", "satadv", "lowf03", "kpers", "--broken"]),
     # server-v2.21 (29.11.2026, the user: small clouds vanish too fast): the "small clouds" table - kept / corr / best;
     # server-v2.22: the shadow "keep" (sunny_de.KEEP_A); server-v2.23: the FSS table (sunny_de.FSS_N) and Europe's
     # broken-cloud stations (the signal that sat drifts sunny there was in the rows from 15.11. on, never in this report)

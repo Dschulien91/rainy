@@ -298,6 +298,12 @@ NWP_SKILL_A, NWP_SKILL_B = 0.10, 0.10
 # KP_START min, linear to KP_W120 at +120
 KP_START = float(os.environ.get("SUNNY_KP_START", "30"))
 KP_W120 = float(os.environ.get("SUNNY_KP_W120", "0.5"))
+# SUNNY_KP=1 (server-v2.39, Germany instance): satkp SERVED - the moved k mixed with the k that stays where it is, at
+# every step (map, points, the model blend on top). Evidence (queue kp, 03./04.12.2026): 264 h at the DWD stations MAE
+# +90/+120 .168/.188 vs .170/.189, grid CSI .75/.67 vs .74/.66, FSS w15 .837/.777 vs .830/.771, broken cloud .318/.313
+# vs .326/.321; 120 h to 04.12. the same (FSS w15 +120 .774 vs .767, stations .103 vs .106). The old served (moved k
+# only) stays scored as the shadow "satmv". Roll back = remove SUNNY_KP from the compose file.
+SUNNY_KP = os.environ.get("SUNNY_KP", "0") == "1"
 
 
 def nwp_weight(lead):
@@ -1529,7 +1535,8 @@ class SunnyDE:
         base_o = fill_nan(ko[1]) if ko is not None and ko[0] == ref else None  # low-sun shadow (low_f_shadow)
         lowf = f"lowf{int(round(10 * self.low_f_shadow)):02d}"
         out = {"sat": {}, "satold": {}, "sharp": {}, "kpers": {}, "pers": {}, "model": {}, "nwp": {}, "shblur": {},
-               "model90": {}, "satnwp": {}, "satadv": {}, "metfog": {}, lowf: {}, "satkp": {}, "keep": {}, "satblur": {}}
+               "model90": {}, "satnwp": {}, "satadv": {}, "metfog": {}, lowf: {}, "satkp": {}, "keep": {}, "satblur": {},
+               "satmv": {}}
         disp = {}
         qm, skill = self._nwp_qm(ref, k1)  # the model's k -> the satellite's distribution at ref; weight factor
         for lead in FC_LEADS:
@@ -1551,6 +1558,10 @@ class SunnyDE:
             sig = max(0.3, BLUR * math.sqrt(lead / 10) * min(1.0, lead / SHARP_MIN))
             kk = cv2.GaussianBlur(kk, (0, 0), sig)
             kk = np.where(kn > 0.5, kk, np.nan).astype(np.float32)
+            kk_mv = kk  # the moved k alone (served until v2.38; with SUNNY_KP the shadow "satmv")
+            a = KP_W120 * min(1.0, max(0.0, (lead - KP_START) / (120.0 - KP_START)))
+            if SUNNY_KP and a > 0:  # served satkp (SUNNY_KP): part of the k stays where it is
+                kk = np.where(kn > 0.5, (1 - a) * kk + a * cv2.GaussianBlur(base, (0, 0), sig), np.nan).astype(np.float32)
             s = share_from_k(kk, e, self.low_f)
             out["sat"][ts] = s
             disp[ts] = self._display(kk, e)
@@ -1583,17 +1594,18 @@ class SunnyDE:
                 # where it is (share KP_W120 at +120, from KP_START) - in daytime showers the clouds grow and decay in
                 # place instead of moving, and the stationary k beat the moved one at the German stations at +90/+120
                 # on 21.11. (MAE .249 vs .257) and 22.11. (.146 vs .154); over the week before the motion won slightly
-                a = KP_W120 * min(1.0, max(0.0, (lead - KP_START) / (120.0 - KP_START)))
-                if a > 0:
-                    ks = cv2.GaussianBlur(base, (0, 0), sig)
-                    km = np.where(kn > 0.5, (1 - a) * kk + a * ks, np.nan).astype(np.float32)
-                    skp = share_from_k(km, e, self.low_f)
-                else:
-                    skp = s
-                if SUNNY_NWP and w > 0 and mq is not None:  # the served model blend on top, as for "sat"
-                    okp = np.isfinite(mq) & np.isfinite(skp)
-                    skp = np.where(okp, (1 - w) * skp + w * share_from_k(mq, e, self.low_f), skp).astype(np.float32)
-                out["satkp"][ts] = skp
+                # (with SUNNY_KP the served one: kk already holds the mix, and "satmv" is the moved k alone)
+                for name, kb, mix in (("satkp", kk_mv, True), ("satmv", kk_mv, False)):
+                    if mix and a > 0:
+                        ks = cv2.GaussianBlur(base, (0, 0), sig)
+                        km = np.where(kn > 0.5, (1 - a) * kb + a * ks, np.nan).astype(np.float32)
+                        skp = share_from_k(km, e, self.low_f)
+                    else:
+                        skp = share_from_k(kb, e, self.low_f)
+                    if SUNNY_NWP and w > 0 and mq is not None:  # the served model blend on top, as for "sat"
+                        okp = np.isfinite(mq) & np.isfinite(skp)
+                        skp = np.where(okp, (1 - w) * skp + w * share_from_k(mq, e, self.low_f), skp).astype(np.float32)
+                    out[name][ts] = skp
                 if base_f is None and (self.area or {}).get("clm"):  # Europe, no fog reported: the plain advection
                     out["metfog"][ts] = s
                 elif base_f is not None:
