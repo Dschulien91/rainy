@@ -192,6 +192,13 @@ NIGHT_MAX_MS = 120 * 60_000
 NIGHT_BOXES = {"po": (44.3, 46.0, 7.3, 12.8), "de": (47.3, 55.0, 6.0, 15.0), "fr": (43.0, 50.0, -2.0, 7.0),
                "ib": (36.5, 43.5, -9.0, 3.0), "pl": (49.5, 54.5, 15.0, 24.0), "uk": (50.0, 58.5, -8.0, 2.0),
                "alps": (45.8, 47.8, 6.0, 15.0)}  # lat min, lat max, lon min, lon max
+# The night map against the airports (server-v2.36): the sunrise / sunset check above uses the sun as truth, so it sees
+# the night map only at its ends. METAR_NIGHT: every slot with the sun below SUN_ELEV at the station, the map shown
+# against each METAR (metar_sky: low cloud or fog / clear) taken within 5 min of the slot's scan, for the slot
+# METAR_NIGHT_LAG_MS before the newest (the reports come in ~10-30 min late). Phases: dusk (the sun >= SUN_ELEV in the
+# 3 h before), dawn (in the 3 h after), night. Rows <prefix>sunmetar_<day>.jsonl, summed up by score_night.py.
+METAR_NIGHT = os.environ.get("SUNNY_METAR_NIGHT", "1") != "0"
+METAR_NIGHT_LAG_MS = 40 * 60_000
 STATION_WAIT_MS = 4 * 3600_000 # station values are 20-110 min behind; give up on a forecast after this
 STATION_LAG_MS = 10 * 60_000   # SD_10 stamped T covers (T-10, T]; the satellite slot S scans Germany ~S+5..S+9
 # Bad slots: now and then one SIDhr file shows sun almost everywhere (08.11. 14:50Z: DNI > 120 W/m2 on 91 % of Germany,
@@ -331,10 +338,26 @@ def share_from_k(k, elev, low_f=None):
     return np.where(elev < SUN_ELEV, np.where(np.isfinite(k), 0.0, np.nan), s).astype(np.float32)
 
 
+def metar_sky(text, vis):
+    """The sky of one METAR (its observation part, padded with spaces; vis in statute miles or None) for the night check
+    (METAR_NIGHT): 1 = low cloud (a BKN / OVC layer or a vertical visibility at or below 10000 ft, or fog: FG / FZFG,
+    visibility below 1 km), 0 = clear (CAVOK, NSC, NCD, SKC, CLR, or FEW / SCT only), None = only higher BKN / OVC
+    (cirrus or altostratus may or may not hide the sun) or no sky group."""
+    if (vis is not None and vis < 0.62) or re.search(r" [+-]?(FZ)?FG ", text):
+        return 1
+    layers = [int(h) for h in re.findall(r" (?:BKN|OVC|VV)(\d{3})", text)]
+    if layers:
+        return 1 if min(layers) <= 100 else None
+    if re.search(r" (?:CAVOK|NSC|NCD|SKC|CLR)\b", text) or re.search(r" (?:FEW|SCT)\d{3}", text):
+        return 0
+    return None
+
+
 def metar_fog(raw, box=METAR_BOX):
-    """{station: (lat, lon, observation time ms, fog)} of the METARs inside box in aviationweather.gov's cache file
+    """{station: (lat, lon, observation time ms, fog, sky)} of the METARs inside box in aviationweather.gov's cache file
     (gzip csv). fog: visibility below 1 km (FG / FZFG when the visibility is missing; not MIFG / BCFG / PRFG / VCFG:
-    shallow, patches, nearby; "AUTO 9999 FG" neither), or a BKN / OVC layer or a vertical visibility at or below 300 ft."""
+    shallow, patches, nearby; "AUTO 9999 FG" neither), or a BKN / OVC layer or a vertical visibility at or below 300 ft.
+    sky: metar_sky."""
     rows = list(csv.reader(gzip.decompress(raw).decode("utf-8", "replace").splitlines()))
     if not rows or rows[0][0] != "raw_text":
         return {}
@@ -357,7 +380,7 @@ def metar_fog(raw, box=METAR_BOX):
                or any(int(h) <= 3 for h in re.findall(r" (?:BKN|OVC|VV)(\d{3})", text)))
         sid = r[col["station_id"]]
         if sid not in out or t > out[sid][2]:
-            out[sid] = (lat, lon, t, fog)
+            out[sid] = (lat, lon, t, fog, metar_sky(text, vis))
     return out
 
 
@@ -408,6 +431,7 @@ EUROPE = {"bbox": (float(_ex[0]), float(_ey[0]), float(_ex[1]), float(_ey[1])), 
           "model": {"lats": (36.0, 59.5), "lons": (-12.0, 25.5), "deg": 0.25, "models": "icon_eu",
                     "low_models": "icon_seamless"}, "prefix": "eu", "clm": True}
 CLM_WMS = "https://view.eumetsat.int/geoserver/wms"   # EUMETView, public (no account), PNG maps of MSG products
+CLM_CAPS = "https://view.eumetsat.int/geoserver/msg_fes/clm/ows?service=WMS&version=1.3.0&request=GetCapabilities"
 CLM_BOX, CLM_DEG = (-25.0, 35.5, 32.0, 67.5), 0.04     # lon0, lat0, lon1, lat1
 # The cloud mask also checks DWD's cloud tops (server-v2.31, Europe instance). CTHin...nEU is a one-channel product
 # ("cloud_top_height_FCI_IR10.5"): it reads cold clear ground at night as a cloud and puts the top where the
@@ -432,30 +456,35 @@ CLM_BOX, CLM_DEG = (-25.0, 35.5, 32.0, 67.5), 0.04     # lon0, lat0, lon1, lat1
 CLM_GATE = os.environ.get("SUNNY_CLM_GATE", "1") != "0"
 CLM_GATE_MS = 20 * 60_000      # the mask image nearest the slot's scan (slot T ~T+7 min, mask image C ~C+11), at most
 CLM_KEEP_MS = OBS_KEEP_MS      # mask images kept for late slots
+CLM_EVERY_S = 180              # image T is listed ~T+18 min: in the cache by ~T+21
 
 
-def clm_cloud(fetch, ts):
-    """EUMETSAT's MSG cloud mask (every 15 min, ~30 min late) as the cloud fraction on a regular lat/lon grid:
-    (lat ascending, lon, float32 1 = cloud / 0 = clear / NaN = no data, image time ms), or None. The newest image
-    15 or 30 min before ts's quarter hour."""
+def clm_latest(fetch):
+    """Time (ms) of EUMETSAT's newest cloud mask image on EUMETView, or None. From the layer's own capabilities (~7 kB):
+    EUMETView answers a GetMap for a time it does not have yet with its nearest image (nearestValue), so asking by the
+    clock filed the image 15 min older under the newer time, about one fetch in five (04.12.2026: image T is listed
+    ~T+18 min)."""
+    m = re.search(rb'<Dimension name="time"[^>]*>[^<]*/(\d{4}-\d\d-\d\dT\d\d:\d\d)', fetch(CLM_CAPS, timeout=25))
+    if m is None:
+        return None
+    return int(datetime.strptime(m.group(1).decode(), "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def clm_cloud(fetch, t):
+    """EUMETSAT's MSG cloud mask image of time t (ms, one that clm_latest lists) as the cloud fraction on a regular
+    lat/lon grid: (lat ascending, lon, float32 1 = cloud / 0 = clear / NaN = no data, t), or None."""
     lon0, lat0, lon1, lat1 = CLM_BOX
     w, h = int(round((lon1 - lon0) / CLM_DEG)), int(round((lat1 - lat0) / CLM_DEG))
-    for back in (15, 30):
-        t = ts // 900_000 * 900_000 - back * 60_000
-        iso = time.strftime("%Y-%m-%dT%H:%M:00.000Z", time.gmtime(t / 1000))
-        url = (f"{CLM_WMS}?service=WMS&version=1.3.0&request=GetMap&layers=msg_fes:clm&styles=&crs=EPSG:4326"
-               f"&bbox={lat0},{lon0},{lat1},{lon1}&width={w}&height={h}&format=image/png&time={iso}")
-        try:
-            a = np.asarray(Image.open(io.BytesIO(fetch(url, timeout=25))).convert("RGBA"))
-        except Exception:
-            continue
-        data = a[..., 3] > 128
-        if data.mean() < 0.2:
-            continue
-        cloud = data & (a[..., 0] > 200) & (a[..., 1] > 200) & (a[..., 2] > 200)   # white = cloud; green / blue = clear
-        frac = np.where(data, cloud.astype(np.float32), np.nan)[::-1]
-        return lat0 + (np.arange(h) + 0.5) * CLM_DEG, lon0 + (np.arange(w) + 0.5) * CLM_DEG, frac, t
-    return None
+    iso = time.strftime("%Y-%m-%dT%H:%M:00.000Z", time.gmtime(t / 1000))
+    url = (f"{CLM_WMS}?service=WMS&version=1.3.0&request=GetMap&layers=msg_fes:clm&styles=&crs=EPSG:4326"
+           f"&bbox={lat0},{lon0},{lat1},{lon1}&width={w}&height={h}&format=image/png&time={iso}")
+    a = np.asarray(Image.open(io.BytesIO(fetch(url, timeout=25))).convert("RGBA"))
+    data = a[..., 3] > 128
+    if data.mean() < 0.2:
+        return None
+    cloud = data & (a[..., 0] > 200) & (a[..., 1] > 200) & (a[..., 2] > 200)   # white = cloud; green / blue = clear
+    frac = np.where(data, cloud.astype(np.float32), np.nan)[::-1]
+    return lat0 + (np.arange(h) + 0.5) * CLM_DEG, lon0 + (np.arange(w) + 0.5) * CLM_DEG, frac, t
 
 
 class SunGrid:
@@ -969,6 +998,11 @@ class SunVerify:
                 self._night(ref)
             except Exception as e:
                 self.log(f"sunny night check failed: {e}")
+            if METAR_NIGHT:
+                try:
+                    self._metar_night(ref)
+                except Exception as e:
+                    self.log(f"sunny METAR night check failed: {e}")
 
     def _night(self, ref):
         """The night map at sunrise and sunset against the sun share once the sun is up (NIGHT_TRUTH_ELEV), on every
@@ -1022,6 +1056,43 @@ class SunVerify:
                     row["by"][name] = [int(m.sum()), int((m & (p == o)).sum()), int((m & o).sum()), int((m & p).sum())]
             rows.append(row)
         self._write(self.prefix + "sunnight", rows)
+
+    def _metar_night(self, ref):
+        """The night map of the slot METAR_NIGHT_LAG_MS before ref against the METARs of its scan (METAR_NIGHT): one row,
+        "by" "<area>|<phase>": [reports, right, low cloud reports, of them shown not sunny]."""
+        sun = self.sun
+        s = ref - METAR_NIGHT_LAG_MS
+        scan = s - sun.shift_ms + 7 * 60_000
+        with sun.lock:
+            d = sun.disp.get(s)
+            got = [v for (_, t), v in sun._metar_sky.items() if abs(t - scan) <= 5 * 60_000]
+        if d is None or not got:
+            return
+        la, lo, sky = (np.array(v) for v in zip(*got))
+        g = sun.grid
+        cols, rows = g.to_pixels(*merc(lo, la))
+        c, r = np.round(cols).astype(int), np.round(rows).astype(int)
+        ok = (c >= 0) & (c < g.nx) & (r >= 0) & (r < g.ny)
+        la, lo, sky, c, r = la[ok], lo[ok], sky[ok], c[ok], r[ok]
+        e = sun_elevation(s - sun.shift_ms, la, lo)
+        v = d[r, c]
+        use = (e < SUN_ELEV) & (v != 255) & (sun.inside()[r, c] > 0.5)
+        if not use.any():
+            return
+        sunny = (1.0 - (v.astype(np.float32) / 254 - 0.05) / 0.8) >= SUNNY  # the shown share (SunnyDE._display)
+        before = np.max([sun_elevation(s - sun.shift_ms - h * 1800_000, la, lo) for h in range(1, 7)], axis=0)
+        after = np.max([sun_elevation(s - sun.shift_ms + h * 1800_000, la, lo) for h in range(1, 7)], axis=0)
+        phase = np.where(before >= SUN_ELEV, "dusk", np.where(after >= SUN_ELEV, "dawn", "night"))
+        right = np.where(sky == 1, ~sunny, sunny)
+        by = {}
+        for name, box in [("all", None)] + list(NIGHT_BOXES.items()):
+            m = use if box is None else use & (la >= box[0]) & (la <= box[1]) & (lo >= box[2]) & (lo <= box[3])
+            for ph in ("dusk", "night", "dawn"):
+                mm = m & (phase == ph)
+                if mm.any():
+                    by[f"{name}|{ph}"] = [int(mm.sum()), int(right[mm].sum()), int((mm & (sky == 1)).sum()),
+                                          int((mm & (sky == 1) & ~sunny).sum())]
+        self._write(self.prefix + "sunmetar", [{"valid": s, "v": monitor.TAG, "by": by}])
 
     def _timeline(self, ref):
         """The run's map frames (last hour + forecast) as the app draws them, step by step: monitor.timeline."""
@@ -1163,7 +1234,8 @@ class SunnyDE:
         self.extra_verify = []                      # SunVerify(stations_only=True): other station truths (SYNOP)
         self._sid_seen = {}                         # slot -> time.time() its SIDhr file was first listed (_wait_cth)
         self.ir_only = set()                        # slots made from the CTH file alone (DWD's SIDhr late, IR_FALLBACK)
-        self._metar = {}                            # METAR station -> (lat, lon, time ms, fog), Europe only
+        self._metar = {}                            # METAR station -> (lat, lon, time ms, fog, sky), Europe only
+        self._metar_sky = {}                        # (station, time ms) -> (lat, lon, sky) for METAR_NIGHT, 4 h
         self._k_fog = None                          # (slot, k with the METAR fog cap) of the last ingest, or None
         self._k_low = None                          # (slot, k with low_f_shadow) of the last ingest, or None
         # the low-sun clear beam factor (see LOW_F) served here, and the other one, scored as a shadow
@@ -1305,7 +1377,7 @@ class SunnyDE:
         METAR_FOG_R0 / R1), or None when none does."""
         t = ts - self.shift_ms
         with self.lock:
-            pts = [(la, lo) for la, lo, tr, fog in self._metar.values() if fog and abs(tr - t) <= METAR_FOG_AGE_MS]
+            pts = [(la, lo) for la, lo, tr, fog, _ in self._metar.values() if fog and abs(tr - t) <= METAR_FOG_AGE_MS]
         if not pts:
             return None
         g = self.grid
@@ -1323,17 +1395,23 @@ class SunnyDE:
             cap[r0:r1, c0:c1] = np.minimum(cap[r0:r1, c0:c1], np.clip((d - METAR_FOG_R0) / (METAR_FOG_R1 - METAR_FOG_R0), 0, 1))
         return cap if cap.min() < 1.0 else None
 
-    def metar_loop(self):
-        """The European METARs (fog) every METAR_EVERY_S, in the background (never in the slot loop)."""
+    def metar_loop(self, fog=True):
+        """The European METARs every METAR_EVERY_S, in the background (never in the slot loop): the fog cap (fog, Europe)
+        and the reports' sky for the night check (METAR_NIGHT)."""
         while True:
             try:
                 got = metar_fog(self.fetch(METAR_URL, timeout=60))
                 cut = time.time() * 1000 - 3 * 3600_000
                 with self.lock:
-                    for sid, rep_ in got.items():
-                        if sid not in self._metar or rep_[2] >= self._metar[sid][2]:
-                            self._metar[sid] = rep_
-                    self._metar = {sid: v for sid, v in self._metar.items() if v[2] >= cut}
+                    if fog:
+                        for sid, rep_ in got.items():
+                            if sid not in self._metar or rep_[2] >= self._metar[sid][2]:
+                                self._metar[sid] = rep_
+                        self._metar = {sid: v for sid, v in self._metar.items() if v[2] >= cut}
+                    for sid, (la, lo, t, _, sky) in got.items():
+                        if sky is not None:
+                            self._metar_sky[(sid, t)] = (la, lo, sky)
+                    self._metar_sky = {k: v for k, v in self._metar_sky.items() if k[1] >= cut - 3600_000}
             except Exception as e:
                 self.log(f"sunny: METAR failed: {e}")
             time.sleep(METAR_EVERY_S)
@@ -1815,29 +1893,38 @@ class SunnyDE:
         return g, s
 
     def clm_loop(self):
-        """EUMETSAT's cloud mask for the area beyond DWD's data, fetched in the background every 10 minutes - never in
-        the slot loop: on 15.11.2026 EUMETView answered HTTP 500 after 20 s, and fetching it per slot (up to four
-        tries) held sunny for all of Europe up for 16 minutes per update."""
+        """EUMETSAT's cloud mask (CLM_GATE, and beyond DWD's area), fetched in the background every CLM_EVERY_S - never
+        in the slot loop: on 15.11.2026 EUMETView answered HTTP 500 after 20 s, and fetching it per slot (up to four
+        tries) held sunny for all of Europe up for 16 minutes per update. The newest image and the one before it
+        (clm_latest), each once."""
         while True:
             try:
-                now = int(time.time() * 1000)
-                c = clm_cloud(self.fetch, now)
-                if c is not None and c[3] not in self._clm_cache:
+                last = clm_latest(self.fetch)
+                for t in ((last - 900_000, last) if last is not None else ()):
+                    with self.lock:
+                        have = t in self._clm_cache
+                    if have:
+                        continue
+                    c = clm_cloud(self.fetch, t)
+                    if c is None:
+                        continue
                     grid = self.grid.regrid(c[0], c[1], c[2], sigma=(0.7, 0.7))
                     u8 = np.where(np.isfinite(grid), np.round(np.clip(grid, 0, 1) * 254), 255).astype(np.uint8)
                     with self.lock:  # by image time, CLM_KEEP_MS (uint8: ~2 MB each instead of ~9)
-                        self._clm_cache[c[3]] = u8
-                        for t in [t for t in self._clm_cache if t < c[3] - CLM_KEEP_MS]:
-                            del self._clm_cache[t]
+                        self._clm_cache[t] = u8
+                        for old in [o for o in self._clm_cache if o < max(self._clm_cache) - CLM_KEEP_MS]:
+                            del self._clm_cache[old]
             except Exception as e:
                 self.log(f"sunny: cloud mask failed: {e}")
-            time.sleep(600)
+            time.sleep(CLM_EVERY_S)
 
     def loop(self):
         self.load_state()
         if (self.area or {}).get("clm"):
             threading.Thread(target=self.clm_loop, daemon=True).start()
             threading.Thread(target=self.metar_loop, daemon=True).start()
+        elif self.area is None:  # Germany: the METARs for the night check only (METAR_NIGHT), no fog cap
+            threading.Thread(target=self.metar_loop, kwargs={"fog": False}, daemon=True).start()
         if self.stations:
             threading.Thread(target=self.stations.loop, daemon=True).start()
         if self.model:

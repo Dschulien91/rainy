@@ -89,8 +89,9 @@ JOBS = [
     ("sunny Europa", ["score_sun.py", "sat", "pers", "kpers", "nwp", "--prefix", "eu"]),
     ("sunny Europa: Varianten im Test (sat = ausgeliefert, seit v2.34 = keep, behält kleine Wolken; satblur = bis v2.33 ausgeliefert; FSS = fairer Kartentest, seit v2.23)", ["score_sun.py", "sat", "satblur", "keep", "sharp", "shblur", "satnwp", "lowf10", "metfog", "--prefix", "eu", "--broken"]),
     # server-v2.32 (03.12.2026, the user: Piacenza clear, sunny overcast - the Po valley's night map had been wrong for
-    # days and nothing measured it; the grid and station rows are daytime only): the night map at sunrise / sunset
-    ("sunny nachts: Karte vor Sonnenaufgang / nach Sonnenuntergang gegen die Sonne kurz danach / davor (richtig = Anteil richtig 'sonnig oder nicht'; gezeigt/echt = sonnige Fläche, unter 1 = nachts zu wolkig)",
+    # days and nothing measured it; the grid and station rows are daytime only): the night map at sunrise / sunset;
+    # server-v2.36: all night against the METARs (score_night.py, second part)
+    ("sunny nachts: Karte vor Sonnenaufgang / nach Sonnenuntergang gegen die Sonne kurz danach / davor (richtig = Anteil richtig 'sonnig oder nicht'; gezeigt/echt = sonnige Fläche, unter 1 = nachts zu wolkig); darunter seit v2.36 die ganze Nacht gegen die Flughafen-Meldungen (METAR): cloud hit = tiefe Wolken / Nebel gemeldet und Karte ohne Sonne, clear hit = klar gemeldet und Karte sonnig, balanced = Mittel beider",
      ["score_night.py"]),
     ("sunny Europa nachts, dasselbe je Gebiet (po = Po-Ebene, de, fr, ib = Iberien, pl, uk, alps; seit v2.31 prüft die EUMETSAT-Wolkenmaske die DWD-Wolkenhöhen)",
      ["score_night.py", "--prefix", "eu"]),
