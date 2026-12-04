@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.40"
+VERSION = "server-v2.41"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -924,7 +924,12 @@ def local_area(fc, last, motion, km_per_px, sigma_km=LOCAL_AREA_KM, slack=LOCAL_
 class DeModelArea:
     """The German radar grid as a ModelRain region: model points only where the map shows the radar."""
     name, MODEL_DEG = "de_model", 0.05  # ICON-D2 has ~2.2 km; 0.05 deg (~4-5 km) is plenty for blending
-    MODELS = MODEL_DOMAIN = None        # best model per place, no area limit (ModelRain reads both)
+    # ICON by name (server-v2.41): without "models" Open-Meteo's best match answers with UKMO UK 2 km in a box
+    # 49.25-53.75 N, 2.25-7.5 E (NRW, Saarland, W Palatinate, Benelux) since our Open-Meteo keeps it for the app (21.11.2026).
+    # DWD gauges 240 h to 04.12., served blend vs plain S-PROG ("pure"), >= 0.1 mm/h CSI +90/+120: inside the box .39/.33
+    # vs .42/.38 (FAR .55/.62 vs .50/.54, too wet), outside (ICON-D2) .38/.38 vs .35/.34 - the blend helps only with ICON.
+    MODELS = os.environ.get("DE_RAIN_MODELS", "icon_seamless") or None
+    MODEL_DOMAIN = None                 # no area limit (ModelRain reads both)
     HOURLY_TOO = True                   # also the hourly sums: shadow "modelh" (server-v2.24, see ModelRain)
 
     def __init__(self, de):
