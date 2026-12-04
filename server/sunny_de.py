@@ -198,6 +198,11 @@ NIGHT_BOXES = {"po": (44.3, 46.0, 7.3, 12.8), "de": (47.3, 55.0, 6.0, 15.0), "fr
 # METAR_NIGHT_LAG_MS before the newest (the reports come in ~10-30 min late). Phases: dusk (the sun >= SUN_ELEV in the
 # 3 h before), dawn (in the 3 h after), night. Rows <prefix>sunmetar_<day>.jsonl, summed up by score_night.py.
 METAR_NIGHT = os.environ.get("SUNNY_METAR_NIGHT", "1") != "0"
+# Regional spikes on the timeline (server-v2.42, SunVerify._spike): the user saw a cloud the size of Austria appear on
+# the Europe map for a moment and vanish (04.12.2026 ~20:57Z); the run was gone, the whole-map change of every run
+# normal. Now each run's block changes (monitor.timeline "blk", ~100 km blocks on the Europe grid) are checked.
+SPIKE_BLK = 0.3    # mean change of the shown share in one block, into the frame and out of it again
+SPIKE_DEG = 1.5
 METAR_NIGHT_LAG_MS = 40 * 60_000
 STATION_WAIT_MS = 4 * 3600_000 # station values are 20-110 min behind; give up on a forecast after this
 STATION_LAG_MS = 10 * 60_000   # SD_10 stamped T covers (T-10, T]; the satellite slot S scans Germany ~S+5..S+9
@@ -1134,11 +1139,36 @@ class SunVerify:
             times = sorted(disp)
             # the displayed sun share (SunnyDE._display), every 2nd cell
             share = lambda d: np.where(d[::2, ::2] == 255, np.nan, 1.0 - (d[::2, ::2].astype(np.float32) / 254 - 0.05) / 0.8)
-            monitor.timeline("sun", self.prefix or "de", ref, [(t - ref) // 60_000 for t in times],
-                             (share(disp[t]) for t in times), self.sun.inside()[::2, ::2] > 0.5,
-                             sum(t <= ref for t in times), log_dir=self.log_dir)
+            g = self.sun.grid
+            row = monitor.timeline("sun", self.prefix or "de", ref, [(t - ref) // 60_000 for t in times],
+                                   (share(disp[t]) for t in times), self.sun.inside()[::2, ::2] > 0.5,
+                                   sum(t <= ref for t in times), log_dir=self.log_dir,
+                                   latlon=(g.lat[::2, ::2], g.lon[::2, ::2]))
+            self._spike(ref, times, disp, row, share)
         except Exception as e:
             self.log(f"sunny timeline failed: {e}")
+
+    def _spike(self, ref, times, disp, row, share):
+        """A block that changes by SPIKE_BLK or more into one frame and back out of the next one (within SPIKE_DEG):
+        a cloud that comes and goes in one frame. Logged, and the three frames kept in verify_log/sunny_odd/ (the
+        server keeps only the last KEEP_RUNS runs)."""
+        blk, at = row.get("blk") or [], row.get("blk_at") or []
+        for i in range(1, len(blk) - 1):
+            if (blk[i] is None or blk[i + 1] is None or blk[i] < SPIKE_BLK or blk[i + 1] < SPIKE_BLK
+                    or at[i] is None or at[i + 1] is None
+                    or max(abs(at[i][0] - at[i + 1][0]), abs(at[i][1] - at[i + 1][1])) > SPIKE_DEG):
+                continue
+            t = times[i]
+            self.log(f"sunny: regional spike in run {ts_stamp(ref)}: frame {ts_stamp(t)} ({(t - ref) // 60_000:+d} min) "
+                     f"near {at[i][0]} N {at[i][1]} E, block change {blk[i]} in, {blk[i + 1]} out")
+            try:
+                d = os.path.join(self.log_dir, "sunny_odd")
+                os.makedirs(d, exist_ok=True)
+                np.savez_compressed(os.path.join(d, f"spike_{self.prefix or 'de'}_{ts_stamp(ref)}_{ts_stamp(t)}.npz"),
+                                    times=np.array(times[i - 1:i + 2]),
+                                    frames=np.stack([share(disp[x]) for x in times[i - 1:i + 2]]).astype(np.float16))
+            except Exception as e:
+                self.log(f"sunny: spike frames not kept: {e}")
 
     def _write(self, kind, lines):
         if not lines:
