@@ -304,6 +304,14 @@ KP_W120 = float(os.environ.get("SUNNY_KP_W120", "0.5"))
 # vs .326/.321; 120 h to 04.12. the same (FSS w15 +120 .774 vs .767, stations .103 vs .106). The old served (moved k
 # only) stays scored as the shadow "satmv". Roll back = remove SUNNY_KP from the compose file.
 SUNNY_KP = os.environ.get("SUNNY_KP", "0") == "1"
+# The Germany instance's weather model (model k, the NWP blend, the fog cap's low cloud) - ICON by name (server-v2.39).
+# Until then the requests had no "models" = Open-Meteo's best match per place, and since our own Open-Meteo also keeps
+# UKMO UK 2 km (and MET Nordic) for the app (21.11.2026), best match answered with UKMO in a box 49.25-53.75 N,
+# 2.25-7.5 E (Benelux, NRW, Saarland, western Rhineland-Palatinate) and MET Nordic north of ~55 N: 04.12.2026 UKMO
+# had full sun there under the stratus ICON-D2 and the satellite showed, and the sunny forecast grew a straight-edged
+# clear rectangle (edges 7.6 E / 49.4 N) from +60 on. icon_seamless = ICON-D2 here (the same values), ICON-EU / global
+# beyond its area or hours.
+DE_MODELS = os.environ.get("SUNNY_DE_MODELS", "icon_seamless")
 
 
 def nwp_weight(lead):
@@ -1243,7 +1251,8 @@ class SunnyDE:
         self.shift_ms = 0                           # DEV replay: frames relabelled by this, the sun stays at the real time
         self.frozen = False
         self.stations = ((EuSunStations if area else SunStations)(fetch, log)) if stations else None
-        self.model = (SunModel(self.grid, openmeteo_url, openmeteo_available, log, **(area or {}).get("model", {}))
+        self.model = (SunModel(self.grid, openmeteo_url, openmeteo_available, log,
+                               **((area or {}).get("model") or {"models": DE_MODELS}))
                       if openmeteo_url else None)
         # Europe: station rows split by network (DE / AT / CH; score_sun.py --prefix eu --by) - 27.11.2026 the analysis
         # read bias -0.12 at the DE/AT/CH stations as soon as DE and CH were in the truth, the Germany instance +0.004
