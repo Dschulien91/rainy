@@ -212,6 +212,7 @@ JUMP_ACCEPT = 2
 # timeline for three hours. Measured on the displayed share (what the map shows at night) where the sun is below
 # SUN_ELEV: mean |change| per 10 min over 20.11.-01.12. p50 .02, p99 .14, largest normal .145; the bad ones .17-.34.
 NIGHT_JUMP_MAX = 0.16
+ODD_DIAG = 0.04  # a low-sun slot whose shown clear share moves more than this (and by half) keeps its inputs (_slot_diag)
 TRUTH_KEEP_MS = 8 * 3600_000
 # Low sun: CS_A is fitted to the clearest pixels of an image, but at a low sun the beam through the usual haze is far
 # weaker. Where the IR cloud tops said "clear" (07.-09.11., 4 M pixels at sunrise/sunset) the beam was sunny in only
@@ -1327,10 +1328,14 @@ class SunnyDE:
             # the same with the other low-sun factor, for the shadow "lowf03" / "lowf10" (see LOW_F)
             k_dni_o = (np.where(e >= SUN_ELEV, np.clip(dni / clear_dni(e, self.low_f_shadow), 0, K_MAX), np.nan)
                        .astype(np.float32) if self.low_f_shadow != self.low_f else None)
-        k_ir = None
+        k_ir, low = None, None
+        diag = {}  # clear shares of the inputs at a low sun (server-v2.38, see _slot_diag)
+        clear = lambda a: round(float(np.nanmean(a[ins] >= 0.5)), 3) if a is not None and np.isfinite(a[ins]).any() else None
+        ins = self.inside() > 0.5
         if cth_data is not None:
             lat, lon, c = read_nc(cth_data, ["CTH"])
             k_ir = k_from_cth(self.grid.regrid(lat, lon, c["CTH"]))
+            diag["ir"] = clear(k_ir)
             # the file's outermost rows / columns read 0 (= no cloud): along its north edge at 63 N that drew a straight
             # cloud-free line across Norway and Finland (15.11.2026) - a 0.3 deg margin is left to the next source
             m = 0.3
@@ -1340,7 +1345,9 @@ class SunnyDE:
             clm = self._clm_near(ts, CLM_GATE_MS) if CLM_GATE else None
             if clm is not None:  # cold clear ground is no cloud: clear where EUMETSAT's mask says clear (CLM_GATE)
                 k_ir = np.where(np.isfinite(k_ir) & (clm < 0.5), 1.0, k_ir).astype(np.float32)
+                diag["mask"] = clear(k_ir)
             low = self.model.field(ts, "low") if self.model and LOWCC_W > 0 else None
+            diag["model"] = clear(None if low is None else 1.0 - low)
             if low is not None:  # fog / low stratus the IR cannot tell from the ground
                 # night and rising sun: replay 08./09.11. vs the DWD stations, morning MAE +60/+90/+120
                 # .102/.110/.124 -> .078/.084/.086, midday unchanged, but evening +10 .099 -> .127: no cap in the
@@ -1349,6 +1356,7 @@ class SunnyDE:
                 fog_time = (e < SUN_ELEV) | (self.elev(ts + 1_800_000) > e) | (sid_data is None)  # IR alone
                 cap = np.clip(1.0 - LOWCC_W * np.nan_to_num(low), 0.0, 1.0)  # no cap outside the model's box
                 k_ir = np.where(fog_time, np.minimum(k_ir, cap), k_ir).astype(np.float32)
+                diag["capped"] = clear(k_ir)
         k_ir_o = k_ir  # the low-sun shadow keeps the IR k as it was
         if k_ir is not None and IR_F != 1.0:
             k_ir = (k_ir * IR_F).astype(np.float32)
@@ -1380,7 +1388,44 @@ class SunnyDE:
         self._k_fog = (ts, k_fog) if k_fog is not None else None  # for the shadow "metfog" (add_slot -> forecast)
         self._k_low = (ts, k_o) if k_o is not None else None      # for the low-sun shadow
         share = share_from_k(k, e, self.low_f)
-        return k, share, self._display(k, e)
+        disp = self._display(k, e)
+        if diag:
+            diag["shown"] = clear(np.where(disp == 255, np.nan, 1.0 - (disp.astype(np.float32) / 254 - 0.05) / 0.8))
+            diag["sid"] = "none" if sid_data is None else ("SIDin" if sidin else "SIDhr")
+        self._diag = (ts, diag, sid_data, cth_data, low)
+        return k, share, disp
+
+    def _slot_diag(self, ts):
+        """Logs the clear shares of a low-sun slot's inputs (IR cloud tops, after the cloud mask, the model's low
+        cloud, after its cap, shown) and keeps the inputs of an odd one. server-v2.38: the Germany map showed one or
+        two slots almost without clear sky at the same clock times every day (03:10, 07:10, 17:00, 21:10, 23:50Z;
+        shown clear .08-.14 -> .00-.04 -> .08-.15), while an offline replay of 04.12. 07:10Z from the very same DWD
+        files gave .10 like its neighbours: the input that differs live is not known yet. A slot whose shown clear
+        share differs from the previous slot's by more than ODD_DIAG and by more than half saves its inputs (SIDhr /
+        CTH bytes, the model's low cloud) to verify_log/sunny_odd/ for an offline replay."""
+        got = getattr(self, "_diag", None)
+        if not got or got[0] != ts or not got[1]:
+            return
+        _, diag, sid, cth, low = got
+        self._diag = None
+        prev, self._diag_prev = getattr(self, "_diag_prev", None), (ts, diag)
+        self.log(f"sunny: slot {ts_stamp(ts)} clear shares {diag} (CTH {getattr(self, '_cth_used', None)})")
+        a, b = (prev[1].get("shown") if prev and ts - prev[0] <= 2 * STEP_MS else None), diag.get("shown")
+        if a is None or b is None or abs(a - b) <= ODD_DIAG or abs(a - b) <= 0.5 * max(a, b):
+            return
+        try:
+            d = os.path.join(LOG_DIR, "sunny_odd")
+            os.makedirs(d, exist_ok=True)
+            stem = os.path.join(d, f"{(self.area or {}).get('prefix', '') or 'de'}_{ts_stamp(ts)}")
+            for name, data in (("sid", sid), ("cth", cth)):
+                if data is not None:
+                    with open(f"{stem}_{name}.bin", "wb") as f:
+                        f.write(data)
+            np.savez_compressed(f"{stem}_model.npz", low=low if low is not None else np.zeros(0, np.float32),
+                                prev_shown=a, shown=b)
+            self.log(f"sunny: slot {ts_stamp(ts)} odd (shown clear {a} -> {b}), inputs kept in {d}")
+        except Exception as e:
+            self.log(f"sunny: odd slot inputs not kept: {e}")
 
     def _clm_near(self, ts, max_ms):
         """EUMETSAT's cloud mask on the grid (float32 0..1, NaN = no data) from the image nearest the slot ts's scan
@@ -1674,6 +1719,7 @@ class SunnyDE:
     def add_slot(self, ts, sid_data, cth_data=None, sidin=False):
         """Ingest one slot as the newest image, make the forecast, hand it to the verification. False: slot skipped."""
         k, share, disp = self.ingest(ts, sid_data, cth_data, sidin)
+        self._slot_diag(ts)
         self._kfog_ref, self._klow_ref = self._k_fog, self._k_low
         jump = self._jump(ts, share)
         if jump is not None and jump > JUMP_MAX and ts - STEP_MS in self.obs:
@@ -1845,6 +1891,7 @@ class SunnyDE:
             data = self.fetch(SID_URL + sids[t], timeout=120)
             if t < (self.ref or 0):  # an older slot that arrived late: history only, no forecast from it
                 k, share, disp = self.ingest(t, data, cth)
+                self._slot_diag(t)
                 nj = [j for j in (self._night_jump(t, disp), self._night_jump(t, disp, back=(-1, -2))) if j is not None]
                 if self._spike(t, share) or (nj and min(nj) > NIGHT_JUMP_MAX):
                     self.skipped.add(t)
