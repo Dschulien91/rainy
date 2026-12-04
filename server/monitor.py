@@ -54,8 +54,11 @@ def note(msg):
 BLOCK = 12  # sun: cells per side of the blocks for the regional change ("blk", server-v2.42)
 
 
+SPIKE = 0.3  # sun: a frame whose block changes this much from both neighbours ("spk")
+
+
 def _block_max(d, ok, b=BLOCK):
-    """The largest mean of d over b x b blocks with at least half their cells ok, and its centre cell (row, col)."""
+    """The largest mean of d over b x b blocks with at least half their cells ok, and its block (row, col)."""
     h, w = (d.shape[0] // b) * b, (d.shape[1] // b) * b
     if not h or not w:
         return 0.0, None
@@ -63,17 +66,25 @@ def _block_max(d, ok, b=BLOCK):
     n = ok[:h, :w].reshape(h // b, b, w // b, b).sum(axis=(1, 3))
     m = np.where(n >= b * b / 2, s / np.maximum(n, 1), 0.0)
     r, c = np.unravel_index(int(np.argmax(m)), m.shape)
-    return float(m[r, c]), (int(r * b + b // 2), int(c * b + b // 2))
+    return float(m[r, c]), (int(r), int(c))
+
+
+def _block_mean(d, ok, at, b=BLOCK):
+    sl = (slice(at[0] * b, (at[0] + 1) * b), slice(at[1] * b, (at[1] + 1) * b))
+    o = ok[sl]
+    return float(d[sl][o].mean()) if o.any() else 0.0
 
 
 def timeline(kind, product, ref, offsets, frames, mask, n_obs, log_dir=None, latlon=None):
     """One timeline row (see the module text). frames: the run's maps in timeline order (rain: mm/h; sun: displayed
     value 0..1, NaN = unknown), offsets: their time in minutes relative to ref, n_obs: how many of them are measured.
     latlon (sun, server-v2.42): the cells' (lat, lon); then also "blk" / "blk_at", per step the largest mean change in
-    one block of BLOCK x BLOCK cells and where: the whole-map mean "chg" hides a cloud the size of Austria that comes
-    and goes in one frame (user 04.12.2026, 21:57 local). Returns the row."""
+    one block of BLOCK x BLOCK cells and where, and "spk": [step, change in, change out, change from the frame before
+    to the one after] in that block where in and out are both >= SPIKE - a flicker when the last is small. The
+    whole-map mean "chg" hides a cloud the size of Austria that comes and goes in one frame (user 04.12.2026, 21:57
+    local). Returns the row."""
     area, chg, prev = [], [None], None
-    blk, blk_at = [None], [None]
+    blk, blk_at, spk, before, pend = [None], [None], [], None, None
     for g in frames:
         if kind == "rain":
             cur = (g >= 0.1) & mask
@@ -90,14 +101,22 @@ def timeline(kind, product, ref, offsets, frames, mask, n_obs, log_dir=None, lat
                 both = ok & prev[1]
                 chg.append(round(float(np.abs(g[both] - prev[0][both]).mean()), 4) if both.any() else None)
                 if latlon is not None:
+                    if pend is not None:  # the block of the last step: its change out, and over both steps
+                        j, v0, at0 = pend
+                        out = _block_mean(np.abs(np.nan_to_num(g - prev[0])), both, at0)
+                        if out >= SPIKE:
+                            skip = _block_mean(np.abs(np.nan_to_num(g - before[0])), ok & before[1], at0)
+                            spk.append([j, round(v0, 3), round(out, 3), round(skip, 3)])
                     v, at = _block_max(np.abs(np.nan_to_num(g - prev[0])), both)
                     blk.append(round(v, 3))
-                    blk_at.append([round(float(latlon[0][at]), 1), round(float(latlon[1][at]), 1)] if at else None)
-            prev = (g, ok)
+                    c = (at[0] * BLOCK + BLOCK // 2, at[1] * BLOCK + BLOCK // 2) if at else None
+                    blk_at.append([round(float(latlon[0][c]), 1), round(float(latlon[1][c]), 1)] if c else None)
+                    pend = (len(blk) - 1, v, at) if at and v >= SPIKE else None
+            before, prev = prev, (g, ok)
     row = {"kind": kind, "product": product, "ref": int(ref), "v": TAG, "t": [int(o) for o in offsets],
            "n_obs": int(n_obs), "area": area, "chg": chg}
     if latlon is not None:
-        row.update(blk=blk, blk_at=blk_at)
+        row.update(blk=blk, blk_at=blk_at, spk=spk)
     _append("timeline", row, ref, log_dir)
     return row
 

@@ -99,20 +99,21 @@ for (kind, product), rs in sorted(runs.items()):
         span = sorted(t for c, t in high if not isolated(t, c))
         print(f"  (Wetter, kein Sprung: {len(high) - len(odd)} Schritte > {limit:.2f} in Folge, {hm(span[0])}-{hm(span[-1])}"
               " - schnelle kleine Schauer)")
-    # sun, server-v2.42: regional spikes - one ~100 km block changes by SPIKE or more into a frame and out of the next
-    # one at the same place (a cloud that comes and goes; user 04.12.2026: "a huge cloud over Austria, briefly")
+    # sun, server-v2.42: regional spikes - one block (~100 km Europe, ~50 km Germany) changes by SPIKE or more into a
+    # frame and out of it, while the frames before and after differ there by at most half of that (a cloud that comes
+    # and goes; user 04.12.2026: "a huge cloud over Austria, briefly"). Moving cloud edges change in and out too, but
+    # keep changing over both steps.
     if kind == "sun" and any("blk" in r for r in rs):
         vals, spikes = [], {}
         for r in rs:
-            blk, at = r.get("blk") or [], r.get("blk_at") or []
-            vals += [v for v in blk if v is not None]
-            for i in range(1, len(blk) - 1):
-                if (blk[i] is not None and blk[i + 1] is not None and min(blk[i], blk[i + 1]) >= SPIKE and at[i]
-                        and at[i + 1] and max(abs(at[i][0] - at[i + 1][0]), abs(at[i][1] - at[i + 1][1])) <= 1.5):
+            vals += [v for v in (r.get("blk") or []) if v is not None]
+            at = r.get("blk_at") or []
+            for i, cin, cout, skip in r.get("spk") or []:
+                if skip <= 0.5 * min(cin, cout) and i < len(at) and at[i]:
                     t = r["ref"] + r["t"][i] * 60_000
-                    spikes.setdefault((t, tuple(at[i])), []).append((r["ref"], min(blk[i], blk[i + 1])))
-        print(f"  regional (Blöcke ~100 km): größte Änderung je Schritt median {median(vals):.3f}, 99 % unter "
-              f"{q(vals, 0.99):.3f}; SPITZEN (Wolke kommt und geht in einem Bild, >= {SPIKE}): {len(spikes)}"
+                    spikes.setdefault((t, tuple(at[i])), []).append((r["ref"], min(cin, cout)))
+        print(f"  regional (Blöcke): größte Änderung je Schritt median {median(vals):.3f}, 99 % unter "
+              f"{q(vals, 0.99):.3f}; AUFBLITZEN (Wolke kommt und geht in einem Bild, >= {SPIKE}): {len(spikes)}"
               + ("" if not spikes else ", " + ", ".join(
                   f"{hm(t)} bei {a[0]} N {a[1]} E ({len(v)} Läufe, {max(c for _, c in v):.2f})"
                   for (t, a), v in sorted(spikes.items(), key=lambda kv: -max(c for _, c in kv[1]))[:5])))

@@ -200,9 +200,9 @@ NIGHT_BOXES = {"po": (44.3, 46.0, 7.3, 12.8), "de": (47.3, 55.0, 6.0, 15.0), "fr
 METAR_NIGHT = os.environ.get("SUNNY_METAR_NIGHT", "1") != "0"
 # Regional spikes on the timeline (server-v2.42, SunVerify._spike): the user saw a cloud the size of Austria appear on
 # the Europe map for a moment and vanish (04.12.2026 ~20:57Z); the run was gone, the whole-map change of every run
-# normal. Now each run's block changes (monitor.timeline "blk", ~100 km blocks on the Europe grid) are checked.
-SPIKE_BLK = 0.3    # mean change of the shown share in one block, into the frame and out of it again
-SPIKE_DEG = 1.5
+# normal. Now each run's block changes (monitor.timeline "blk" / "spk", ~100 km blocks on the Europe grid, ~50 km on
+# Germany's) are checked. The first rule (in and out >= 0.3) also caught fast moving cloud edges (Bavaria 21:20Z).
+SPIKE_SKIP = 0.5   # flicker: the frames before and after differ in that block by at most this x the change in / out
 METAR_NIGHT_LAG_MS = 40 * 60_000
 STATION_WAIT_MS = 4 * 3600_000 # station values are 20-110 min behind; give up on a forecast after this
 STATION_LAG_MS = 10 * 60_000   # SD_10 stamped T covers (T-10, T]; the satellite slot S scans Germany ~S+5..S+9
@@ -1149,18 +1149,16 @@ class SunVerify:
             self.log(f"sunny timeline failed: {e}")
 
     def _spike(self, ref, times, disp, row, share):
-        """A block that changes by SPIKE_BLK or more into one frame and back out of the next one (within SPIKE_DEG):
-        a cloud that comes and goes in one frame. Logged, and the three frames kept in verify_log/sunny_odd/ (the
-        server keeps only the last KEEP_RUNS runs)."""
-        blk, at = row.get("blk") or [], row.get("blk_at") or []
-        for i in range(1, len(blk) - 1):
-            if (blk[i] is None or blk[i + 1] is None or blk[i] < SPIKE_BLK or blk[i + 1] < SPIKE_BLK
-                    or at[i] is None or at[i + 1] is None
-                    or max(abs(at[i][0] - at[i + 1][0]), abs(at[i][1] - at[i + 1][1])) > SPIKE_DEG):
+        """A block that changes by monitor.SPIKE or more into one frame and out of it again, while the frames before
+        and after it differ by at most SPIKE_SKIP of that (monitor.timeline "spk"): a cloud that comes and goes in one
+        frame. Logged, and the three frames kept in <log dir>/sunny_odd/ (the server keeps only KEEP_RUNS runs)."""
+        at = row.get("blk_at") or []
+        for i, cin, cout, skip in row.get("spk") or []:
+            if skip > SPIKE_SKIP * min(cin, cout) or i + 1 >= len(times):
                 continue
             t = times[i]
             self.log(f"sunny: regional spike in run {ts_stamp(ref)}: frame {ts_stamp(t)} ({(t - ref) // 60_000:+d} min) "
-                     f"near {at[i][0]} N {at[i][1]} E, block change {blk[i]} in, {blk[i + 1]} out")
+                     f"near {at[i][0]} N {at[i][1]} E, block change {cin} in, {cout} out, {skip} over both")
             try:
                 d = os.path.join(self.log_dir, "sunny_odd")
                 os.makedirs(d, exist_ok=True)
