@@ -213,7 +213,10 @@ METAR_NIGHT = os.environ.get("SUNNY_METAR_NIGHT", "1") != "0"
 # the Europe map for a moment and vanish (04.12.2026 ~20:57Z); the run was gone, the whole-map change of every run
 # normal. Now each run's block changes (monitor.timeline "blk" / "spk", ~100 km blocks on the Europe grid, ~50 km on
 # Germany's) are checked. The first rule (in and out >= 0.3) also caught fast moving cloud edges (Bavaria 21:20Z).
-SPIKE_SKIP = 0.5   # flicker: the frames before and after differ in that block by at most this x the change in / out
+# 05.12.2026: the real flickers (CTH files without their cloud mask, see CTH_CLEAR_MIN; Lithuania after a restart)
+# had .00-.04 of the change in / out over both steps, narrow cloud bands and drifting open cells in forecast frames
+# .22-.42 (the Atlantic at 60 N, Lower Saxony +130 min): 0.5 -> 0.2.
+SPIKE_SKIP = 0.2   # flicker: the frames before and after differ in that block by at most this x the change in / out
 METAR_NIGHT_LAG_MS = 40 * 60_000
 STATION_WAIT_MS = 4 * 3600_000 # station values are 20-110 min behind; give up on a forecast after this
 STATION_LAG_MS = 10 * 60_000   # SD_10 stamped T covers (T-10, T]; the satellite slot S scans Germany ~S+5..S+9

@@ -33,6 +33,7 @@ if "--day" in args:
 MIN_AREA = 500                           # rain: wet cells needed for a step to count
 FLOOR = {"rain": 0.35, "sun": 0.08}      # a step below this is never called a jump
 SPIKE = 0.3                              # sun: block change in and out (sunny_de.SPIKE_BLK)
+SPIKE_SKIP = 0.2                         # sun: ... and over both steps at most this x that (sunny_de.SPIKE_SKIP)
 NAMES = {("rain", "dwd"): "Regen DWD-Vorhersage", ("rain", "own"): "Regen eigene Vorhersage", ("rain", "eu"): "Regen Europa",
          ("sun", "de"): "sunny Deutschland", ("sun", "eu"): "sunny Europa"}
 
@@ -100,16 +101,16 @@ for (kind, product), rs in sorted(runs.items()):
         print(f"  (Wetter, kein Sprung: {len(high) - len(odd)} Schritte > {limit:.2f} in Folge, {hm(span[0])}-{hm(span[-1])}"
               " - schnelle kleine Schauer)")
     # sun, server-v2.42: regional spikes - one block (~100 km Europe, ~50 km Germany) changes by SPIKE or more into a
-    # frame and out of it, while the frames before and after differ there by at most half of that (a cloud that comes
-    # and goes; user 04.12.2026: "a huge cloud over Austria, briefly"). Moving cloud edges change in and out too, but
-    # keep changing over both steps.
+    # frame and out of it, while the frames before and after differ there by at most SPIKE_SKIP of that (a cloud that
+    # comes and goes; user 04.12.2026: "a huge cloud over Austria, briefly"). Moving cloud edges change in and out too,
+    # but keep changing over both steps (sunny_de.SPIKE_SKIP).
     if kind == "sun" and any("blk" in r for r in rs):
         vals, spikes = [], {}
         for r in rs:
             vals += [v for v in (r.get("blk") or []) if v is not None]
             at = r.get("blk_at") or []
             for i, cin, cout, skip in r.get("spk") or []:
-                if skip <= 0.5 * min(cin, cout) and i < len(at) and at[i]:
+                if skip <= SPIKE_SKIP * min(cin, cout) and i < len(at) and at[i]:
                     t = r["ref"] + r["t"][i] * 60_000
                     spikes.setdefault((t, tuple(at[i])), []).append((r["ref"], min(cin, cout)))
         print(f"  regional (Blöcke): größte Änderung je Schritt median {median(vals):.3f}, 99 % unter "
