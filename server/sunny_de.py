@@ -92,6 +92,17 @@ FC_LEADS = range(10, 151, 10)  # minutes after the newest image (it is ~20 min o
 POLL_S = 120                   # new files every 10 min
 CTH_WAIT_AREA = 0.5            # night / twilight: a slot waits for its own CTH file (SunnyDE._wait_cth) ...
 CTH_WAIT_S = 15 * 60           # ... at most this long after its SIDhr file appeared
+# DWD's CTH files without the cloud mask (found 05.12.2026): every pixel got a cloud top, clear ground too (its own
+# temperature read as a height of 2-5 km), so the night map drew all of Germany overcast for one image and half of
+# Europe's IR area (the regional spike check caught 23:50, 03:10 and 17:00Z; the user's cloud over Austria on 04.12.
+# ~20:57Z was likely one). Of the 288 files of 03.-05.12. six had no clear pixels (share of CTH 0 .008-.010, only the
+# outermost rows; daily at 11:30, 11:40 and 23:50Z), all others .306 or more. More such files come first and are
+# replaced ~5 min later: live the IR clear share was 0.0 at 03:10, 07:10, 07:20, 09:10-09:40 and 17:00Z on 05.12., the
+# files listed now are fine (17:00 taken at 17:17:49, replaced at 17:22:21). Such a file is not used (CTH_CLEAR_MIN):
+# at night / twilight the slot waits for the replacement at most CTH_FIX_S, then takes the neighbouring CTH file (cloud
+# tops 10 min older rather than none); only when all near files are broken the nearest is used as before.
+CTH_CLEAR_MIN = 0.1
+CTH_FIX_S = 8 * 60
 # DWD's SIDhr (DNI) files stopped at 07:00Z on 24.11.2026 while the CTH (IR cloud top) files kept coming: sunny Germany
 # AND Europe froze on the 07:00Z picture for hours (the app showed a "forecast" that ended in the past). When the
 # newest CTH slot is IR_FALLBACK_MS newer than the newest SIDhr slot, the newer slots are made without the DNI: the
@@ -407,6 +418,17 @@ def metar_fog(raw, box=METAR_BOX):
 def k_from_cth(cth):
     """Clear-sky index estimated from the IR cloud top height (m)."""
     return np.clip((CTH1 - cth) / (CTH1 - CTH0), 0.0, 1.0).astype(np.float32)
+
+
+def cth_clear_share(data):
+    """Share of the pixels without a cloud top (CTH 0) in a CTH file, None if it cannot be read (CTH_CLEAR_MIN)."""
+    try:
+        _, _, c = read_nc(data, ["CTH"])
+    except Exception:
+        return None
+    a = c["CTH"]
+    ok = np.isfinite(a)
+    return float((a[ok] == 0).mean()) if ok.any() else None
 
 
 def read_nc(data, names):
@@ -1301,6 +1323,7 @@ class SunnyDE:
         self._clm_cache = {}                        # image time -> EUMETSAT cloud mask on the grid (clm_cloud, uint8)
         self.extra_verify = []                      # SunVerify(stations_only=True): other station truths (SYNOP)
         self._sid_seen = {}                         # slot -> time.time() its SIDhr file was first listed (_wait_cth)
+        self._cth_bad = {}                          # CTH file name -> time.time() it was first seen broken (_cth_pick)
         self.ir_only = set()                        # slots made from the CTH file alone (DWD's SIDhr late, IR_FALLBACK)
         self._metar = {}                            # METAR station -> (lat, lon, time ms, fog, sky), Europe only
         self._metar_sky = {}                        # (station, time ms) -> (lat, lon, sky) for METAR_NIGHT, 4 h
@@ -1907,10 +1930,36 @@ class SunnyDE:
         taken at once, the slot was paired with the CTH of 10 min before and the map lagged one IR image all night.
         Waited for only while at least CTH_WAIT_AREA of the shown area is below DAY_ELEV (by day the DNI decides and
         nothing is held up), and at most CTH_WAIT_S after the SIDhr file was first seen (server-v1.79)."""
-        ins = self.inside() > 0.5
-        if not ins.any() or float((e[ins] < DAY_ELEV).mean()) < CTH_WAIT_AREA:
+        if not self._ir_matters(e):
             return False
         return time.time() - self._sid_seen.setdefault(t, time.time()) < CTH_WAIT_S
+
+    def _ir_matters(self, e):
+        """At least CTH_WAIT_AREA of the shown area is below DAY_ELEV (the IR cloud tops decide there)."""
+        ins = self.inside() > 0.5
+        return bool(ins.any()) and float((e[ins] < DAY_ELEV).mean()) >= CTH_WAIT_AREA
+
+    def _cth_pick(self, t, cands, night):
+        """The CTH file for slot t from cands [(slot, file name), nearest first] that has its cloud mask
+        (CTH_CLEAR_MIN): (bytes, name); "wait" when t's own file is broken, night and seen broken less than CTH_FIX_S
+        ago (DWD replaces most within ~5 min); the nearest when all are broken."""
+        first = None
+        for c, name in cands:
+            data = self.fetch(CTH_URL + name, timeout=120)
+            first = first or (data, name)
+            share = cth_clear_share(data)
+            if share is None or share >= CTH_CLEAR_MIN:  # unreadable: ingest says so, as before
+                if name in self._cth_bad:
+                    self.log(f"sunny: CTH file {name} replaced by DWD, clear share now {share}")
+                    del self._cth_bad[name]
+                return data, name
+            if name not in self._cth_bad:
+                self.log(f"sunny: CTH file {name} without its cloud mask (clear share {share:.3f}), not used")
+            seen = self._cth_bad.setdefault(name, time.time())
+            if c == t and night and time.time() - seen < CTH_FIX_S:
+                return "wait"
+        self.log(f"sunny: slot {ts_stamp(t)} only CTH files without the cloud mask near, the nearest used")
+        return first
 
     def update(self):
         if self.frozen:
@@ -1931,6 +1980,7 @@ class SunnyDE:
         cths = None
         n = 0
         self._sid_seen = {t: s for t, s in self._sid_seen.items() if t > newest - OBS_KEEP_MS}
+        self._cth_bad = {n: s for n, s in self._cth_bad.items() if s > time.time() - OBS_KEEP_MS / 1000}
         for t in want:
             e = self.elev(t)
             cth = None
@@ -1939,11 +1989,12 @@ class SunnyDE:
                     cths = cths if cths is not None else self._listing(CTH_URL, r"CTHin(\d{12})nEU\.nc\.bz2")
                     if t not in cths and self._wait_cth(t, e):
                         break  # this slot (and the newer ones) in a later round
-                    near = [c for c in cths if abs(c - t) <= 10 * 60_000]
-                    if near:
-                        c = min(near, key=lambda c: abs(c - t))
-                        cth = self.fetch(CTH_URL + cths[c], timeout=120)
-                        self._cth_used = cths[c]  # named when the slot is skipped (NIGHT_JUMP_MAX)
+                    near = sorted((c for c in cths if abs(c - t) <= 10 * 60_000), key=lambda c: abs(c - t))
+                    if near:  # the nearest file that has its cloud mask (CTH_CLEAR_MIN)
+                        got = self._cth_pick(t, [(c, cths[c]) for c in near], self._ir_matters(e))
+                        if got == "wait":
+                            break  # this slot (and the newer ones) in a later round, once DWD has replaced the file
+                        cth, self._cth_used = got  # named when the slot is skipped (NIGHT_JUMP_MAX)
                 except Exception as ex:
                     self.log(f"sunny: CTH failed: {ex}")
             data = self.fetch(SID_URL + sids[t], timeout=120)
@@ -1989,8 +2040,8 @@ class SunnyDE:
         for t in want[-7:]:
             sid = (self.fetch(SID_URL + sidin[t], timeout=180)
                    if t in sidin and float(np.nanmax(self.elev(t))) >= SUN_ELEV else None)
-            name = cths.get(t) or cth15.get(t)
-            cth = self.fetch(CTH_URL + name, timeout=120) if name else None
+            names = [(t, n) for n in (cths.get(t), cth15.get(t)) if n]  # the 10-min file, else the 15-min one
+            cth = self._cth_pick(t, names, False)[0] if names else None  # (CTH_CLEAR_MIN)
             if sid is None and cth is None:  # only a SIDin file, and the sun is down: nothing to make it from
                 continue
             self.ir_only.add(t)
