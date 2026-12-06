@@ -48,8 +48,8 @@ JOBS = [
     ("Regen Deutschland gegen das spätere Radarbild: DWD, eigene, 'bleibt wie es ist' (pers) - CSI mit ~9 km Toleranz (Menge Vorhersage/real)",
      ["score_same.py", "dwd", "own", "pers"]),
     ("Regen Deutschland, dasselbe zellgenau (ohne Toleranz: wer trifft die Ränder)", ["score_same.py", "dwd", "own", "pers", "--strict"]),
-    ("Regen Deutschland: Varianten im Test (nur gemeinsame Läufe; own = ausgeliefert, seit v1.93 mit Wettermodell = model, pure = reines S-PROG wie bis v1.92, modelh = model mit den feineren Stundenwerten des Wettermodells, seit v2.24; modela = model, aber reine Verschiebung, solange sie gut trifft, seit v2.35)",
-     ["score_same.py", "dwd", "own", "pure", "model", "modelh", "modela", "cells", "sprog0"]),
+    ("Regen Deutschland: Varianten im Test (nur gemeinsame Läufe; own = ausgeliefert, seit v1.93 mit Wettermodell = model, pure = reines S-PROG wie bis v1.92, modelh = model mit den feineren Stundenwerten des Wettermodells, seit v2.24; modela = model, aber reine Verschiebung, solange sie gut trifft, seit v2.35; modelpm = model, aber mit den Regenstärken von reinem S-PROG und Modell statt gemittelt, seit v2.48)",
+     ["score_same.py", "dwd", "own", "pure", "model", "modelh", "modela", "modelpm", "cells", "sprog0"]),
     ("Regen Deutschland an den Regenmessern (rainy = DWD-Vorhersage wie in der App, own = eigene; CSI POD FAR)", ["score.py", "--rain-only"]),
     # each shadow row of score.py counts its own cases; only --same-with puts them on the same ones (24.11.2026: "pure"
     # looked far worse than own while being identical - it existed for one dry day only)
@@ -59,6 +59,9 @@ JOBS = [
     ("Regen Deutschland an den Regenmessern, gleiche Fälle: own (ausgeliefert) gegen modelh (Wettermodell aus Stundenwerten)", ["score.py", "--rain-only", "--same", "--same-with", "modelh"]),
     # server-v2.35 (03.12.2026): "modela" = the served blend, but plain S-PROG while S-PROG verifies well (widespread rain)
     ("Regen Deutschland an den Regenmessern, gleiche Fälle: own (ausgeliefert) gegen modela (Wettermodell nur, solange die reine Verschiebung nicht gut trifft)", ["score.py", "--rain-only", "--same", "--same-with", "modela"]),
+    # server-v2.48 (06.12.2026): "modelpm" = the served blend's placement, intensities by probability matching (queue i1:
+    # the linear mix halves the peaks - own sent almost no moderate / heavy rain in the second hour)
+    ("Regen Deutschland an den Regenmessern, gleiche Fälle: own (ausgeliefert) gegen modelpm (Mischung ohne abgeschwächte Regenstärken)", ["score.py", "--rain-only", "--same", "--same-with", "modelpm"]),
     ("Regen-Alarme: Anteil richtiger Alarme (Regen am Regenmesser innerhalb +-15 min um den vorhergesagten Beginn); point = Regel am Punkt, circle = echte Alarmregel (5-km-Kreis); reliability = wie oft es je nach vorhergesagtem nassen Anteil des Kreises wirklich regnete", ["verify_alerts.py"]),
     ("Regen Europa, ganzes OPERA-Gebiet", ["score_same.py", "own", "pers", "--log", "eugrid"]),
     ("Regen Europa, zellgenau", ["score_same.py", "own", "pers", "--log", "eugrid", "--strict"]),

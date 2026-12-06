@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.47"
+VERSION = "server-v2.48"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -469,6 +469,51 @@ def blend_new_cells(model, fc, ref, times=None, rate=None, km_per_px=None, weigh
         add = cov & ~near
         g[add] = np.maximum(g[add], w * m[add])
     return fc
+
+
+def prob_match_blend(model, mixed, pure, ref, weight=radar_weight, sample=2):
+    """Probability matching of the blended forecast (queue item i1, shadow "modelpm", server-v2.48): the linear radar /
+    model mix halves every peak that the two do not share, so the served Germany blend sends almost no moderate or
+    heavy rain in the second hour (04.12.2026: 1 mm POD +120 own .12 vs plain S-PROG .31; alerts 'stark' own 2 vs DWD
+    61). Here the blend only decides WHERE it rains (its ranks); the values come from the mixture of the two
+    distributions, w x S-PROG's + (1 - w) x the model's, with w the blend's radar weight at that lead - as pySTEPS'
+    STEPS blending does (cdf matching to the weighted combination). Leads with w >= 1 stay as they are (no model)."""
+    with model.lock:
+        times, rate, issued = model.times, model.rate, model.issued
+    if rate is None or ref - issued > MODEL_MAX_AGE_MS:
+        return mixed
+    out = []
+    for i, (g, p) in enumerate(zip(mixed, pure)):
+        w = weight((i + 1) * STEP_MS / 60_000)
+        m = None if w >= 1 else model.field(ref + (i + 1) * STEP_MS, g.shape, times, rate)
+        if m is None:
+            out.append(g)
+            continue
+        cov = g >= 0
+        pv = p[::sample, ::sample][cov[::sample, ::sample]].astype(np.float32)
+        mv = m[::sample, ::sample][cov[::sample, ::sample]].astype(np.float32)
+        if pv.size < 100:
+            out.append(g)
+            continue
+        vals = np.concatenate([np.maximum(pv, 0), np.maximum(mv, 0)])
+        wts = np.concatenate([np.full(pv.size, w / pv.size), np.full(mv.size, (1 - w) / mv.size)])
+        o = np.argsort(vals, kind="stable")
+        vals, cw = vals[o], np.cumsum(wts[o])
+        cw /= cw[-1]
+        # only the blend's wet pixels take values (its dry ones stay dry: ranking the ties at 0 would sprinkle drizzle
+        # in raster order); they take the top quantiles of the target, so a drier target dries the blend's weakest edges
+        wet = cov & (g > 0)
+        gv = g[wet]
+        n, f = gv.size, gv.size / max(1, int(cov.sum()))
+        if n == 0:
+            out.append(g)
+            continue
+        q = np.empty(n, np.float64)
+        q[np.argsort(gv, kind="stable")] = 1 - f + (np.arange(n) + 0.5) / n * f
+        h = g.copy()
+        h[wet] = np.interp(q, cw, vals).astype(g.dtype)
+        out.append(h)
+    return out
 
 
 def model_loop(model):
@@ -1024,6 +1069,14 @@ class OwnNowcast:
         gv = globals().get("GRID_VERIFY")
         pv = gv.recent_csi("pure", 60, ref - 30 * 60_000) if gv is not None else None
         modela = grids if pv is not None and pv >= MODELA_PURE_MIN else model
+        # shadow "modelpm" (server-v2.48, queue item i1): the served blend's placement with S-PROG's / the model's
+        # intensities (probability matching, see prob_match_blend) - a shadow must never stop the run
+        modelpm = None
+        try:
+            pm = prob_match_blend(self.model, mixed, fc, ref)
+            modelpm = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(pm)}
+        except Exception as e:
+            log(f"own nowcast: shadow modelpm failed: {e}")
         dwd_new = self._dwd_new_cells(ref)  # takes de.lock itself: not inside the block below
         with de.lock:
             if de.ref == ref:
@@ -1034,7 +1087,8 @@ class OwnNowcast:
                 # scored by fcverify only; dwdnew = DWD's own forecast plus the model's new showers in the 2nd hour
                 de.fc_shadow = {"model": model, "pure": grids, "dwdnew": dwd_new, "cells": cells, "sprog0": sprog0,
                                 "modela": modela,
-                                **({"modelh": modelh} if modelh else {})}
+                                **({"modelh": modelh} if modelh else {}),
+                                **({"modelpm": modelpm} if modelpm else {})}
         self.done = ref
         log(f"[{datetime.now():%H:%M:%S}] own nowcast: run {datetime.fromtimestamp(ref / 1000, timezone.utc):%H:%M}Z in {time.time() - started:.0f}s")
         if DE_SHARE is not None:  # Germany inside the own Europe picture (de_share.py, server-v2.18)
