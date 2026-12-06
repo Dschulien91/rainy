@@ -103,6 +103,13 @@ CTH_WAIT_S = 15 * 60           # ... at most this long after its SIDhr file appe
 # tops 10 min older rather than none); only when all near files are broken the nearest is used as before.
 CTH_CLEAR_MIN = 0.1
 CTH_FIX_S = 8 * 60
+# A second kind of broken CTH file (found 06.12.2026, server-v2.49): CTHin202612060330nEU carried a whole scan swath
+# 39.5-44.4 N, 19.6 W - 27.5 E (14 % of the pixels) of values far outside the file's valid_range 0..25000 (down to
+# -19459, opa 100); k_from_cth read them as "no cloud top" = clear, so Europe's night map showed a straight clear band
+# for one image (regional spike 43.8 N 18.5 W, IR clear share .281 -> .323 -> .278). DWD kept that version. read_nc now
+# turns values outside valid_range into no data, and a file with more than CTH_BAD_MAX of them counts as broken like
+# one without its cloud mask (wait for a replacement at night, else the neighbouring file).
+CTH_BAD_MAX = 0.01
 # DWD's SIDhr (DNI) files stopped at 07:00Z on 24.11.2026 while the CTH (IR cloud top) files kept coming: sunny Germany
 # AND Europe froze on the 07:00Z picture for hours (the app showed a "forecast" that ended in the past). When the
 # newest CTH slot is IR_FALLBACK_MS newer than the newest SIDhr slot, the newer slots are made without the DNI: the
@@ -424,18 +431,23 @@ def k_from_cth(cth):
 
 
 def cth_clear_share(data):
-    """Share of the pixels without a cloud top (CTH 0) in a CTH file, None if it cannot be read (CTH_CLEAR_MIN)."""
+    """Share of the pixels without a cloud top (CTH 0) in a CTH file, None if it cannot be read (CTH_CLEAR_MIN);
+    0.0 when more than CTH_BAD_MAX of its pixels are outside the valid range (a broken swath, see CTH_BAD_MAX)."""
     try:
-        _, _, c = read_nc(data, ["CTH"])
+        _, _, c = read_nc(data, ["CTH"], bad_share=True)
     except Exception:
         return None
     a = c["CTH"]
+    if c.get("CTH_bad", 0.0) > CTH_BAD_MAX:
+        return 0.0
     ok = np.isfinite(a)
     return float((a[ok] == 0).mean()) if ok.any() else None
 
 
-def read_nc(data, names):
-    """(lat, lon, {name: float32 grid with NaN for fill values}) of a (bz2) netCDF3 file with a regular lat/lon grid."""
+def read_nc(data, names, bad_share=False):
+    """(lat, lon, {name: float32 grid with NaN for fill values}) of a (bz2) netCDF3 file with a regular lat/lon grid.
+    Values outside the variable's valid_range are NaN too (unscaled variables only, see CTH_BAD_MAX); bad_share adds
+    {name + "_bad": share of such values}."""
     if data[:3] == b"BZh":
         data = bz2.decompress(data)
     f = netcdf_file(io.BytesIO(data), "r", mmap=False)
@@ -447,6 +459,13 @@ def read_nc(data, names):
         fill = getattr(v, "_FillValue", None)
         if fill is not None:
             a[a == float(fill)] = np.nan
+        vr = getattr(v, "valid_range", None)
+        if vr is not None and len(vr) == 2 and float(getattr(v, "scale_factor", 1.0)) == 1.0                 and float(getattr(v, "add_offset", 0.0)) == 0.0:
+            with np.errstate(invalid="ignore"):
+                bad = (a < float(vr[0])) | (a > float(vr[1]))
+            if bad_share:
+                out[n + "_bad"] = float(bad.mean())
+            a[bad] = np.nan
         out[n] = a
     f.close()
     return lat, lon, out
@@ -1957,7 +1976,7 @@ class SunnyDE:
                     del self._cth_bad[name]
                 return data, name
             if name not in self._cth_bad:
-                self.log(f"sunny: CTH file {name} without its cloud mask (clear share {share:.3f}), not used")
+                self.log(f"sunny: CTH file {name} without its cloud mask or with a broken swath (clear share {share:.3f}), not used")
             seen = self._cth_bad.setdefault(name, time.time())
             if c == t and night and time.time() - seen < CTH_FIX_S:
                 return "wait"
