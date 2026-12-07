@@ -267,6 +267,7 @@ class MinuteGauges:
         self.ca_empty = {}     # stamp ms -> answers without records (3: given up)
         self.ca_count = [0, 0]  # values, wet values since the last log line
         self.ca_failed_at = 0.0
+        self.us_ok_at = 0.0     # the last USA poll that returned values (a catch-up span after an outage)
 
     def _ok_us(self):
         known = {s[1] for s in self.stations() if s[0] == "us"}
@@ -323,10 +324,19 @@ class MinuteGauges:
             now = time.time()
             if first or (now - self.us_at >= self.US_EVERY_S - 300 and now % 3600 >= self.US_AT_MIN * 60):
                 self.us_at = now
+                # after an outage (06.12.2026: the IEM unreachable 19:30-22:05Z, then one empty answer) the next good
+                # poll reaches back to the last good one, up to the IEM's 24 h, so no hours stay missing
+                hours = 6 if first else self.US_HOURS
+                if self.us_ok_at:
+                    hours = max(hours, min(24, int((now - self.us_ok_at) / 3600) + 2))
                 try:
-                    g, n, wet = self.poll_us(f"hours={6 if first else self.US_HOURS}")
-                    self.log(f"minute gauges: USA {g} gauges, {n} 10-min values ({wet} wet), Canada {self.ca_count[0]} "
-                             f"values ({self.ca_count[1]} wet) since the last line, {time.time() - now:.0f} s")
+                    g, n, wet = self.poll_us(f"hours={hours}")
+                    if not g:
+                        raise ValueError(f"no USA values in the last {hours} h")
+                    self.us_ok_at = now
+                    self.log(f"minute gauges: USA {g} gauges, {n} 10-min values ({wet} wet){f' ({hours} h)' if hours > self.US_HOURS else ''}, "
+                             f"Canada {self.ca_count[0]} values ({self.ca_count[1]} wet) since the last line, "
+                             f"{time.time() - now:.0f} s")
                     self.ca_count = [0, 0]
                 except Exception as e:
                     self.us_at = now - self.US_EVERY_S + 900     # again in ~15 min

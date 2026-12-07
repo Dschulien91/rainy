@@ -619,6 +619,18 @@ class SunGrid:
         return np.where(n > 0.5, v / np.maximum(n, 1e-6), np.nan).astype(np.float32)
 
 
+def _move(a, mx, my):
+    """a moved along the flow (cv2.remap at mx / my). Where the source lies outside the grid the pixel keeps its own
+    value (persistence): the old BORDER_REPLICATE took the edge row at the trajectory's column, which slides along the
+    edge from one lead to the next - at the Europe grid's north edge (66.8 N) and west edge (25 W) the forecast frames
+    showed diagonal clear / cloud streaks that flipped every 10 min (07.12.2026: about half of the day's regional
+    "spikes", 66-67 N and 25 W at +90..+140 min)."""
+    v = cv2.remap(a, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    h, w = a.shape
+    out = (mx < 0) | (mx > w - 1) | (my < 0) | (my > h - 1)
+    return np.where(out, a, v).astype(a.dtype) if out.any() else v
+
+
 def fill_nan(a, sigma=15.0):
     """Unknown pixels from their surroundings (normalised blur), what stays unknown -> 0.5."""
     ok = np.isfinite(a)
@@ -1443,6 +1455,16 @@ class SunnyDE:
             if clm is not None:  # cold clear ground is no cloud: clear where EUMETSAT's mask says clear (CLM_GATE)
                 k_ir = np.where(np.isfinite(k_ir) & (clm < 0.5), 1.0, k_ir).astype(np.float32)
                 diag["mask"] = clear(k_ir)
+                # by day beyond DWD's SID (east of 26 E, north of 59.8 N) the k came from the one-channel IR alone, which
+                # reads low stratus as clear: 07.12.2026 the Europe map had dead-straight clear strips at 26.0-27.7 E
+                # (Lithuania / Belarus, up to the CTH file's east edge) and 60-62 N (Finland) under overcast stratus,
+                # cloud .05 next to .85 on both sides. There (no DNI, sun up) the mask's cloud caps the IR k as the mask
+                # fills the area beyond the CTH file (1 - 0.92 * mask), so the seams at 26 E / 59.8 N and at the CTH
+                # file's edge disappear.
+                nodni = (e >= SUN_ELEV) & ~np.isfinite(k_dni) & np.isfinite(k_ir) & np.isfinite(clm)
+                if nodni.any():
+                    k_ir = np.where(nodni, np.minimum(k_ir, 1.0 - 0.92 * clm), k_ir).astype(np.float32)
+                    diag["nodni"] = clear(k_ir)
             low = self.model.field(ts, "low") if self.model and LOWCC_W > 0 else None
             diag["model"] = clear(None if low is None else 1.0 - low)
             if low is not None:  # fog / low stratus the IR cannot tell from the ground
@@ -1635,8 +1657,7 @@ class SunnyDE:
             e = self.elev(ts)
             if flow is not None:
                 mx, my = self.grid.gx - flow[..., 0] * lead, self.grid.gy - flow[..., 1] * lead
-                kk = cv2.remap(base, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                kn = cv2.remap(known, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                kk, kn = _move(base, mx, my), _move(known, mx, my)
             else:
                 kk, kn = base.copy(), known
             kold = ksharp = None
@@ -1700,11 +1721,11 @@ class SunnyDE:
                 if base_f is None and (self.area or {}).get("clm"):  # Europe, no fog reported: the plain advection
                     out["metfog"][ts] = s
                 elif base_f is not None:
-                    kf_ = cv2.remap(base_f, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) if flow is not None else base_f
+                    kf_ = _move(base_f, mx, my) if flow is not None else base_f
                     kf_ = np.where(kn > 0.5, cv2.GaussianBlur(kf_, (0, 0), sig), np.nan).astype(np.float32)
                     out["metfog"][ts] = share_from_k(kf_, e, self.low_f)
                 if base_o is not None:  # the plain advection with the other low-sun factor (Germany: as served before v1.79)
-                    ko_ = cv2.remap(base_o, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) if flow is not None else base_o
+                    ko_ = _move(base_o, mx, my) if flow is not None else base_o
                     ko_ = np.where(kn > 0.5, cv2.GaussianBlur(ko_, (0, 0), sig), np.nan).astype(np.float32)
                     out[lowf][ts] = share_from_k(ko_, e, self.low_f_shadow)
                 out["satold"][ts] = share_from_k(kold, e, self.low_f)
@@ -1779,11 +1800,16 @@ class SunnyDE:
         """Mean |displayed share - an earlier image's| where the sun is below SUN_ELEV inside the shown area (the first
         of `back` steps that exists), or None without such an image or with fewer than 2000 such pixels."""
         with self.lock:
-            prev = next((self.disp[ts - b * STEP_MS] for b in back if ts - b * STEP_MS in self.obs
-                         and ts - b * STEP_MS in self.disp), None)
+            pts = next((ts - b * STEP_MS for b in back if ts - b * STEP_MS in self.obs
+                        and ts - b * STEP_MS in self.disp), None)
+            prev = None if pts is None else self.disp[pts]
         if prev is None:
             return None
-        m = (self.inside() > 0.5) & (self.elev(ts) < SUN_ELEV) & (disp != 255) & (prev != 255)
+        # only pixels that were below SUN_ELEV in BOTH images: at dusk the pixels that just crossed it change from the
+        # DNI / IR blend to the capped IR k by design (06.12.2026 14:10Z / 14:20Z: 0.27 / 0.50, both skipped, a 30-min
+        # gap and a 0.33 step at 14:30Z in the Germany timeline; the same on 05.12.)
+        m = ((self.inside() > 0.5) & (self.elev(ts) < SUN_ELEV) & (self.elev(pts) < SUN_ELEV)
+             & (disp != 255) & (prev != 255))
         if m.sum() < 2000:
             return None
         sh = lambda d: (d[m].astype(np.float32) / 254 - 0.05) / 0.8
