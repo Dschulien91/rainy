@@ -264,10 +264,66 @@ class SynopFeed:
             time.sleep(300)
 
 
+# Broken 1-hour amounts (07.12.2026): Iceland's ~60 hourly reporting stations sent 1-h precipitation 0.0 in every report
+# since at least 20.11. (9253 reports 04.-06.12., none wet) while Iceland's 3-h amounts were wet in 41 % - the gauge
+# archive held 0 wet hours at sy:is for 17 days, and the alert check counted 1332 alerts there as false (0 % hits).
+# Some single stations elsewhere do the same (France 7, others 17 on 04.-06.12.). A station's 1-h amounts are not
+# used when, over the last BAD_DAYS days, it sent >= BAD_MIN_N of them, none above 0, while its own 3 / 6-h amounts
+# were wet >= BAD_MIN_WET times; a country's when its stations sent >= BAD_COUNTRY_N 1-h amounts, none above 0,
+# while >= BAD_COUNTRY_SHARE of its 3 / 6-h amounts were wet.
+BAD_DAYS, BAD_MIN_N, BAD_MIN_WET = 3, 24, 2
+BAD_COUNTRY_N, BAD_COUNTRY_SHARE = 300, 0.05
+_bad_cache = {}
+
+
+def _country_of(sid):
+    try:
+        return country(int(sid))
+    except (TypeError, ValueError):
+        return None
+
+
+def bad_hourly(log_dir, until):
+    """(station ids, country codes) whose 1-hour amounts are not measurements (see BAD_DAYS), from the BAD_DAYS UTC
+    days up to the one of until (cached per day)."""
+    day = int(until // 86400_000)
+    key = (log_dir, day)
+    if key in _bad_cache:
+        return _bad_cache[key]
+    st, cc = {}, {}
+    for d in range(day - BAD_DAYS + 1, day + 1):
+        fp = os.path.join(log_dir, "synop", time.strftime("%Y%m%d", time.gmtime(d * 86400)) + ".jsonl")
+        try:
+            f = open(fp)
+        except OSError:
+            continue
+        with f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                c = _country_of(r.get("id"))
+                s = st.setdefault(r["id"], [0, 0, 0])  # 1-h reports, 1-h wet, 3 / 6-h wet
+                k = cc.setdefault(c, [0, 0, 0, 0])      # 1-h reports, 1-h wet, 3 / 6-h reports, 3 / 6-h wet
+                for p, mm in r.get("rr", []):
+                    if p == -1:
+                        s[0] += 1; s[1] += mm > 0; k[0] += 1; k[1] += mm > 0
+                    elif p in (-3, -6):
+                        s[2] += mm > 0; k[2] += 1; k[3] += mm > 0
+    bad_st = {sid for sid, s in st.items() if s[0] >= BAD_MIN_N and s[1] == 0 and s[2] >= BAD_MIN_WET}
+    bad_cc = {c for c, k in cc.items() if c and k[0] >= BAD_COUNTRY_N and k[1] == 0 and k[2]
+              and k[3] / k[2] >= BAD_COUNTRY_SHARE}
+    _bad_cache.clear()
+    _bad_cache[key] = (bad_st, bad_cc)
+    return bad_st, bad_cc
+
+
 def hourly_rain(log_dir, ids, since, until):
     """{wmo: {end time ms: mm in the hour}} of the stations' 1-hour precipitation amounts (a station may send a
-    report twice - the later line wins; equal anyway)."""
-    want, out = set(ids), {}
+    report twice - the later line wins; equal anyway). Stations with broken 1-hour amounts are left out (bad_hourly)."""
+    bad_st, bad_cc = bad_hourly(log_dir, until)
+    want, out = {i for i in ids if i not in bad_st and (not bad_cc or _country_of(i) not in bad_cc)}, {}
     d = os.path.join(log_dir, "synop")
     for day in range(int(since // 86400_000), int(until // 86400_000) + 1):
         fp = os.path.join(d, time.strftime("%Y%m%d", time.gmtime(day * 86400)) + ".jsonl")
