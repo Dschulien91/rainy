@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.51"
+VERSION = "server-v2.52"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -993,6 +993,14 @@ class DeModelArea:
 
 
 OWN_MODEL = os.environ.get("OWN_MODEL") == "1"  # Germany: serve the "model" shadow as own (see OwnNowcast.step)
+# OWN_MODELH=1 (server-v2.52, 08.12.2026): serve "modelh" (the same blend from the model's HOURLY sums) instead of "model".
+# Open-Meteo stores the 15-min sums in 0.1 mm, so the 15-min model rain is 0 / 0.4 / 0.8 mm/h only (76 % of the wet
+# model points 0.4 on 08.12.). Blended linearly from +60, (1 - w) x 0.4 reaches the map's 0.05 / 0.1 mm/h classes at the
+# SAME lead (+75 / +90) everywhere: a light-rain blanket switched on at once, the daily report's "STUFE +90" (own
+# timeline step +85..+95 median .43-.47 vs .12-.28 around it, every day 01.-08.12.). The hourly sums (0.1 mm/h steps)
+# cross the classes at spread-out leads. Scores on the same cases are level: DWD gauges 06.-08.12. +120 CSI .52 vs .51,
+# 1 mm .09 vs .08; 72 h cell by cell +120 .58 vs .57, tolerant .81 x0.88 vs .80 x0.87. "model" stays scored as a shadow.
+OWN_MODELH = os.environ.get("OWN_MODELH") == "1"
 MODELA_PURE_MIN = 0.40  # shadow "modela": plain S-PROG instead of the model blend above this verified +60 CSI
 
 
@@ -1083,7 +1091,7 @@ class OwnNowcast:
                 # OWN_MODEL=1 (server-v1.90): the "model" shadow is served as our own forecast - it led at the DWD
                 # gauges from +60 on 3 rain days (20.-23.11.2026, never worse) and cell by cell from +90 over 7 days;
                 # plain S-PROG stays measured as the shadow "pure" (also recorded while OWN_MODEL is off, then = own)
-                de.set_own(ref, model if OWN_MODEL else grids)
+                de.set_own(ref, (modelh if OWN_MODELH and modelh else model) if OWN_MODEL else grids)
                 # scored by fcverify only; dwdnew = DWD's own forecast plus the model's new showers in the 2nd hour
                 de.fc_shadow = {"model": model, "pure": grids, "dwdnew": dwd_new, "cells": cells, "sprog0": sprog0,
                                 "modela": modela,
