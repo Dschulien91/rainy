@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.52"
+VERSION = "server-v2.53"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -471,17 +471,18 @@ def blend_new_cells(model, fc, ref, times=None, rate=None, km_per_px=None, weigh
     return fc
 
 
-def prob_match_blend(model, mixed, pure, ref, weight=radar_weight, sample=2):
+def prob_match_blend(model, mixed, pure, ref, weight=radar_weight, sample=2, times=None, rate=None):
     """Probability matching of the blended forecast (queue item i1, shadow "modelpm", server-v2.48): the linear radar /
     model mix halves every peak that the two do not share, so the served Germany blend sends almost no moderate or
     heavy rain in the second hour (04.12.2026: 1 mm POD +120 own .12 vs plain S-PROG .31; alerts 'stark' own 2 vs DWD
     61). Here the blend only decides WHERE it rains (its ranks); the values come from the mixture of the two
     distributions, w x S-PROG's + (1 - w) x the model's, with w the blend's radar weight at that lead - as pySTEPS'
     STEPS blending does (cdf matching to the weighted combination). Leads with w >= 1 stay as they are (no model)."""
-    with model.lock:
-        times, rate, issued = model.times, model.rate, model.issued
-    if rate is None or ref - issued > MODEL_MAX_AGE_MS:
-        return mixed
+    if rate is None:
+        with model.lock:
+            times, rate, issued = model.times, model.rate, model.issued
+        if rate is None or ref - issued > MODEL_MAX_AGE_MS:
+            return mixed
     out = []
     for i, (g, p) in enumerate(zip(mixed, pure)):
         w = weight((i + 1) * STEP_MS / 60_000)
@@ -568,6 +569,46 @@ def sprog_nowcast(seq, mot, steps, down, thr=0.1, probmatch="cdf", levels=6, ar_
         g[g < 0.05] = 0
         g[last < 0] = NODATA
         out.append(g.astype(np.float16))  # compact right away: 24 full-size float32 frames would need ~1.6 GB
+    return out
+
+
+# FAKE HEAVY CORES (server-v2.53, 10.12.2026): S-PROG's field gets smoother with the lead (only the large scales stay
+# predictable), but its CDF matching gives it the last image's FULL intensity distribution - so all the heavy pixels that
+# are scattered over the country collect in one contiguous core at the smooth field's maximum (10.12. 09:45Z: 17 mm/h at
+# 49.6 N 9.5 E at +75, rain 0.5 mm/h there, DWD 0.8). Germany, 43 runs 08.-10.12.: largest patch >= 2.5 mm/h at +60 /
+# +120 432 / 513 cells, real 221 / 225; >= 5 mm/h 91-97 % false. Now the values come from the last image smoothed to the
+# scale still predictable at that lead (Gaussian, CORE_KM_PER_MIN km per minute: 3 km at +60, 6 km at +120); S-PROG's
+# ranks (where), wet area and total stay. Offline at ~300 DWD gauges, 117 runs of 07.-10.12.: >= 0.1 mm/h CSI +60 +.01,
+# +90 +.015, +120 +.02, 1 and 2.5 mm/h level; mean abs. error against the radar -3 ... -5 %, patches 353 / 322 cells.
+# 0.1 km per minute: 0.1 mm/h better still, but 1 mm worse in light rain. OWN_CORES=0 = the old matching.
+OWN_CORES = os.environ.get("OWN_CORES", "1") != "0"
+CORE_KM_PER_MIN = 0.05
+
+
+def soften_cores(fc, last, km_per_px, down=2, rate=CORE_KM_PER_MIN, steps=None):
+    """fc: S-PROG steps (NODATA outside); last: the newest analysis (same grid). Returns the steps with every wet
+    pixel's value replaced by the same quantile of the last image smoothed for that lead (see above)."""
+    coarse = _coarse(last, down)
+    cov = coarse >= 0
+    src = np.where(cov, coarse, 0).astype(np.float32)
+    out = []
+    for i, g in enumerate(fc):
+        gf = np.asarray(g, np.float32)
+        wet = gf > 0
+        n, total = int(wet.sum()), int((gf >= 0).sum())
+        if n < 100:
+            out.append(g)
+            continue
+        lead = (steps[i] if steps is not None else i + 1) * STEP_MS / 60_000
+        v = np.sort(cv2.GaussianBlur(src, (0, 0), max(0.3, rate * lead / (km_per_px * down)))[cov])
+        gv = gf[wet]
+        rank = np.empty(n, np.float32)
+        rank[np.argsort(gv, kind="stable")] = np.arange(n, dtype=np.float32)
+        q = 1.0 - (n - rank - 0.5) / total            # the wet pixels are the top n of all covered ones
+        h = np.interp(q * (len(v) - 1), np.arange(len(v)), v).astype(np.float32)
+        h *= float(gv.sum()) / max(float(h.sum()), 1e-6)
+        gf[wet] = h
+        out.append(gf.astype(np.float16))
     return out
 
 
@@ -1001,7 +1042,6 @@ OWN_MODEL = os.environ.get("OWN_MODEL") == "1"  # Germany: serve the "model" sha
 # cross the classes at spread-out leads. Scores on the same cases are level: DWD gauges 06.-08.12. +120 CSI .52 vs .51,
 # 1 mm .09 vs .08; 72 h cell by cell +120 .58 vs .57, tolerant .81 x0.88 vs .80 x0.87. "model" stays scored as a shadow.
 OWN_MODELH = os.environ.get("OWN_MODELH") == "1"
-MODELA_PURE_MIN = 0.40  # shadow "modela": plain S-PROG instead of the model blend above this verified +60 CSI
 
 
 class OwnNowcast:
@@ -1047,56 +1087,48 @@ class OwnNowcast:
         motion = {}
         fc0 = sprog_nowcast([g.astype(np.float32) for g in seq], [g.astype(np.float32) for g in mot], FC_STEPS, self.DOWN,
                             thr=self.THR, motion_out=motion)
-        fc = advect_blend(fc0, seq[-1], motion)  # no break at "now" (ADV_FADE_MIN)
-        pure = {ref + (i + 1) * STEP_MS: g for i, g in enumerate(fc)}
+        last = seq[-1].astype(np.float32)
+        core = soften_cores(fc0, last, de.KM_PER_PX, self.DOWN) if OWN_CORES else fc0
+        fc = advect_blend(core, last, motion)  # no break at "now" (ADV_FADE_MIN)
+        pure = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(fc)}
         sprog0 = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(fc0)}  # shadow: before 10.11.
-        mixed = [g.astype(np.float32) for g in fc]
-        mixed = blend_new_cells(self.model, self.model.blend(mixed, ref), ref, km_per_px=de.KM_PER_PX)
-        model = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(mixed)}
-        grids = {t: g.astype(np.float16) for t, g in pure.items()}
-        # 07.11. (30 h, 361 runs): the model blend lowers CSI >= 1 mm/h at +120 from .40 (pure S-PROG) to .31 but keeps
-        # the amount near 1 (pure: 1.26). Which half does it: the smearing towards the model (Region.blend) or the
-        # model's new showers (blend_new_cells)? Shadow "cells" = S-PROG + new showers only, no smearing.
-        # ("mix" = DWD to +30 fading to own was dropped: by construction it equals dwd early and own late.)
-        cells = blend_new_cells(self.model, [g.astype(np.float32) for g in fc], ref, km_per_px=de.KM_PER_PX)
-        cells = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(cells)}
-        # shadow "modelh" (server-v2.24): "model" with the model's HOURLY sums (0.1 mm/h steps) instead of its 15-min
-        # sums (0.4 mm/h steps: blocks at +90/+120 in light rain, drizzle lost) - same blend, same new showers
-        modelh = None
+        del core
+        # The weather model in the second hour (blend + its new showers, served since server-v1.90: it led at the DWD
+        # gauges from +60). "modelh" (served since v2.52) = from the model's HOURLY sums (0.1 mm/h steps) instead of its
+        # 15-min sums (0.4 mm/h steps: blocks at +90/+120 in light rain, drizzle lost), which stay the fallback "model".
         with self.model.lock:
             th, rh, issued = self.model.times_h, self.model.rate_h, self.model.issued
-        if rh is not None and ref - issued <= MODEL_MAX_AGE_MS:
-            mh = [g.astype(np.float32) for g in fc]
-            mh = blend_new_cells(self.model, self.model.blend(mh, ref, th, rh), ref, th, rh, km_per_px=de.KM_PER_PX)
-            modelh = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(mh)}
-        # shadow "modela" (server-v2.35, queue item ma): the model blend only while plain S-PROG does not verify well - in
-        # widespread rain (pure's cell-by-cell CSI at +60 >= MODELA_PURE_MIN over the runs verified in the last 30 min)
-        # pure itself. 03.12.2026: the served blend lost to pure in every hour with pure CSI >= .45 (front 02./03.12.: -.09
-        # .. -.21 at +120) and won in scattered drizzle; offline 30.11.-03.12. (987 runs, +120 >= 0.1 mm/h cell by cell)
-        # own .386, pure .424, this rule .415 (pure picked in 37 % of the runs), +60 equal, 1 mm .191 / .202 / .200.
-        gv = globals().get("GRID_VERIFY")
-        pv = gv.recent_csi("pure", 60, ref - 30 * 60_000) if gv is not None else None
-        modela = grids if pv is not None and pv >= MODELA_PURE_MIN else model
-        # shadow "modelpm" (server-v2.48, queue item i1): the served blend's placement with S-PROG's / the model's
-        # intensities (probability matching, see prob_match_blend) - a shadow must never stop the run
-        modelpm = None
-        try:
-            pm = prob_match_blend(self.model, mixed, fc, ref)
-            modelpm = {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(pm)}
-        except Exception as e:
-            log(f"own nowcast: shadow modelpm failed: {e}")
+        hourly = OWN_MODELH and rh is not None and ref - issued <= MODEL_MAX_AGE_MS
+        th, rh = (th, rh) if hourly else (None, None)
+
+        def with_model(steps):
+            m = [g.astype(np.float32) for g in steps]
+            return blend_new_cells(self.model, self.model.blend(m, ref, th, rh), ref, th, rh, km_per_px=de.KM_PER_PX)
+
+        as_run = lambda steps: {ref + (i + 1) * STEP_MS: g.astype(np.float16) for i, g in enumerate(steps)}
+        mixed = with_model(fc)
+        shadows = {"pure": pure, "sprog0": sprog0}
+        # shadow "cdf" (server-v2.53): what was served before soften_cores - S-PROG with the last image's full
+        # distribution, same model blend. Shadow "modelpm" (server-v2.48, queue item i1): the served blend's placement
+        # with S-PROG's / the model's intensities (prob_match_blend). A shadow must never stop the run.
+        # Dropped in v2.53: "model" (15-min sums = modelh), "modela" (plain S-PROG in widespread rain: at the gauges
+        # 07.-10.12. +120 .41 vs .48 for the blend) and "cells" (new showers only).
+        for name, make in (("cdf", lambda: with_model(advect_blend(fc0, last, motion)) if OWN_CORES else None),
+                           ("modelpm", lambda: prob_match_blend(self.model, mixed, fc, ref, times=th, rate=rh))):
+            try:
+                made = make()
+                if made is not None:
+                    shadows[name] = as_run(made)
+            except Exception as e:
+                log(f"own nowcast: shadow {name} failed: {e}")
+        served = as_run(mixed)
+        del mixed
         dwd_new = self._dwd_new_cells(ref)  # takes de.lock itself: not inside the block below
         with de.lock:
             if de.ref == ref:
-                # OWN_MODEL=1 (server-v1.90): the "model" shadow is served as our own forecast - it led at the DWD
-                # gauges from +60 on 3 rain days (20.-23.11.2026, never worse) and cell by cell from +90 over 7 days;
-                # plain S-PROG stays measured as the shadow "pure" (also recorded while OWN_MODEL is off, then = own)
-                de.set_own(ref, (modelh if OWN_MODELH and modelh else model) if OWN_MODEL else grids)
+                de.set_own(ref, served if OWN_MODEL else pure)
                 # scored by fcverify only; dwdnew = DWD's own forecast plus the model's new showers in the 2nd hour
-                de.fc_shadow = {"model": model, "pure": grids, "dwdnew": dwd_new, "cells": cells, "sprog0": sprog0,
-                                "modela": modela,
-                                **({"modelh": modelh} if modelh else {}),
-                                **({"modelpm": modelpm} if modelpm else {})}
+                de.fc_shadow = {**shadows, "dwdnew": dwd_new}
         self.done = ref
         log(f"[{datetime.now():%H:%M:%S}] own nowcast: run {datetime.fromtimestamp(ref / 1000, timezone.utc):%H:%M}Z in {time.time() - started:.0f}s")
         if DE_SHARE is not None:  # Germany inside the own Europe picture (de_share.py, server-v2.18)
@@ -1130,6 +1162,7 @@ class Region:
     MODEL_DEG = None  # lat/lon spacing of the weather model rain used for blending (None: no blending)
     SPROG_DOWN = 0    # S-PROG runs at grid resolution / SPROG_DOWN (0: simple nowcast only)
     ADV_SHADOWS = {}  # name -> (fade_min, speed): scored shadows of the moved last image's hand-over to S-PROG
+    CORE_SHADOW = None  # name of the scored shadow with soften_cores (without the NWP blend: vs own0)
     LA_SHADOWS = {}   # name -> sigma_km: scored shadows of local_amount's window (without the NWP blend: vs own0)
     RAW_DOWN = 3      # the forecast without the model's new cells (fc_raw) is kept at grid resolution / RAW_DOWN
     ORO_DEM = None    # terrain file for the shadow "oro" (oro_forecast; EuropeOpera: dem_eu4km.npz)
@@ -1300,7 +1333,7 @@ class Region:
                     pure_small = {last_t + (i + 1) * STEP_MS: cv2.resize(np.asarray(g, np.float32), (g.shape[1] // d, g.shape[0] // d),
                                   interpolation=cv2.INTER_AREA).astype(np.float16) for i, g in enumerate(pure)}
                     ks = [lead // 5 for lead in INFLOW_LEADS]
-                    raw_k = [pure[k - 1] for k in ks] if self.LA_SHADOWS and LOCAL_AMOUNT else None
+                    raw_k = [pure[k - 1] for k in ks] if (self.LA_SHADOWS or self.CORE_SHADOW) and LOCAL_AMOUNT else None
                     if LOCAL_AMOUNT:  # every region keeps its rain amount (local_amount, 16.11.2026)
                         pure = local_amount(pure, last, motion, self.KM_PER_PX, keep=False)
                     fc = advect_blend(pure, last, motion)  # no break at "now" (ADV_FADE_MIN)
@@ -1315,6 +1348,10 @@ class Region:
                             for n, sig in self.LA_SHADOWS.items() if raw_k is not None else ():
                                 la = local_amount(raw_k, last, motion, self.KM_PER_PX, sigma_km=sig, keep=False, steps=ks)
                                 adv[n] = small(advect_blend(la, last, motion, steps=ks))
+                            if self.CORE_SHADOW and raw_k is not None:
+                                co = soften_cores(raw_k, np.asarray(last, np.float32), self.KM_PER_PX, self.SPROG_DOWN, steps=ks)
+                                co = local_amount(co, last, motion, self.KM_PER_PX, keep=False, steps=ks)
+                                adv[self.CORE_SHADOW] = small(advect_blend(co, last, motion, steps=ks))
                         except Exception as e:
                             log(f"{self.name} extra shadows failed: {e}")
                             adv = None
@@ -1795,6 +1832,33 @@ class EuropeOpera(Region):
         except Exception as e:  # never lose an image over the watch
             log(f"radar watch failed: {e}")
 
+    # IMPOSSIBLE ECHO (server-v2.53, 10.12.2026): since 08.12. OPERA's Hungarian part carries clusters of 2-40 km2 at
+    # exactly 95 dBZ (interference west of Budapest, 47.2-47.7 N 17.4 E, over 60 images in two days) - 5000-15 000 mm/h
+    # in the 4 km image. That moved along the whole forecast, pulled local_amount's 150 km factor to its x3 limit over
+    # Hungary / eastern Austria / Slovakia and spoilt the Hungarian gauge factor. Echo above SPIKE_DBZ is no rain: the
+    # pixel gets the mean of its surroundings instead; real hail is capped at CAP_DBZ (~155 mm/h).
+    SPIKE_DBZ, CAP_DBZ = 75.0, 58.0
+
+    @classmethod
+    def unspike(cls, dbz, nod):
+        """dbz (dry and no data = -32) with impossible echo replaced by its surroundings (rain rate, 11 x 11 km)."""
+        bad = dbz > cls.SPIKE_DBZ
+        dbz = np.minimum(dbz, cls.CAP_DBZ).astype(np.float32)
+        if not bad.any():
+            return dbz
+        good = (~bad & ~nod).astype(np.float32)
+        ys, xs = np.nonzero(bad)
+        r0, r1 = max(0, ys.min() - 8), ys.max() + 9   # only the box around the spikes: the whole grid is 17 million px
+        c0, c1 = max(0, xs.min() - 8), xs.max() + 9
+        g, box = good[r0:r1, c0:c1], (slice(r0, r1), slice(c0, c1))
+        rate = dbz_to_rate(dbz[box]) * g
+        mean = cv2.blur(rate, (11, 11)) / np.maximum(cv2.blur(g, (11, 11)), 1e-6)
+        fill = np.where(mean >= 0.05, 10 * np.log10(np.maximum(200.0 * np.maximum(mean, 1e-6) ** 1.6, 1e-6)), -32.0)
+        sub = dbz[box]
+        sub[bad[box]] = fill[bad[box]]
+        dbz[box] = sub
+        return dbz
+
     def load(self, url):
         with h5py.File(io.BytesIO(fetch(url)), "r") as f:
             d = f["dataset1/data1/data"][:]
@@ -1805,6 +1869,7 @@ class EuropeOpera(Region):
         nod = d == nodata
         dbz = d * gain + offset
         dbz[(d == undetect) | nod] = -32.0
+        dbz = self.unspike(dbz, nod)
         rate = cv2.medianBlur(dbz_to_rate(dbz), 3) * self.GAIN   # median removes single-pixel clutter
         if EU_KM > 1:  # mean over the covered 1 km pixels; no data where most of the block is outside the radar range
             k = EU_KM
@@ -1856,8 +1921,9 @@ class EuropeNational(EuropeOpera):
     # moved last image; local_amount's 150 km window then filled the decay S-PROG let happen over NL / Flanders back into
     # the band's core. Offline (12 event runs + 12 runs of 16./17.11., +120 vs the later picture): sigma 50 km -> Wallonia
     # x1.79 -> 1.61, NL x0.53 -> 0.76 in the event, Wallonia 1.29 -> 1.14 on the quiet days, domain CSI unchanged.
-    # Scored shadow "la50" (without the NWP blend: compare with own0).
-    LA_SHADOWS = {"la50": 50.0}
+    # Shadow "la50" until server-v2.53 (never better than own0); now "cores": S-PROG without its fake heavy cores
+    # (soften_cores, served in Germany since v2.53) - without the NWP blend: compare with own0.
+    CORE_SHADOW = "cores"
     ORO_SERVE = ORO_SERVE  # server-v2.19: "oro" served outside Austria (see ORO_SERVE above)
 
     def __init__(self):

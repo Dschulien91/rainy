@@ -15,6 +15,8 @@ truth those rows were 20- and 40-minute sums or false "dry" hours. The hourly re
 HOURLY_FROM_MIN = 45  # a METAR row counts as an hourly amount when sent at minute HOURLY_FROM_MIN..59 or 0
 STUCK_MIN_MM = 2.54   # 0.1 inch: smaller values (0.01 / 0.02 inch) do repeat in steady drizzle
 STUCK_REPEATS = 6
+STUCK_BIG_MM, STUCK_BIG_REPEATS = 10.0, 2   # the same >= 10 mm three hours in a row is never rain (server-v2.53: after a
+#                                             restart K2W6 wrote 6-7 rows of 61 mm before the rule above saw it, 07./08.12.)
 
 
 def stuck_gauges(rows):
@@ -26,7 +28,8 @@ def stuck_gauges(rows):
     out = set()
     for sid, v in by.items():
         n = sum(1 for t, mm in v.items() if mm is not None and mm >= STUCK_MIN_MM and v.get(t - 3600_000) == mm)
-        if n >= STUCK_REPEATS:
+        big = sum(1 for t, mm in v.items() if mm is not None and mm >= STUCK_BIG_MM and v.get(t - 3600_000) == mm)
+        if n >= STUCK_REPEATS or big >= STUCK_BIG_REPEATS:
             out.add(sid)
     return out
 

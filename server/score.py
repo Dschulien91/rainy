@@ -131,7 +131,7 @@ def score_rain(hours):
                 preds = [("rainy", fc), ("persist", at_issue)]
                 # own: our own forecast; shadows: Europe composite only; the same without the model's new cells
                 # "modela" (server-v2.35) was recorded but never read here until v2.39: its daily report section was empty
-                for name in ("own", "model", "pure", "modelh", "modela", "modelpm", "opera", "noblend"):
+                for name in ("own", "model", "pure", "modelh", "modela", "modelpm", "cdf", "opera", "noblend"):
                     if name in r:
                         v = np.interp([t - 7.5 * 60_000, t - 2.5 * 60_000], ts, r[name][:, j]).mean()
                         if not math.isnan(v):
@@ -141,13 +141,13 @@ def score_rain(hours):
                 if SAME_WITH and not all(any(k == w for k, _ in preds) for w in SAME_WITH):
                     continue
                 for k, p in preds:
-                    for th, (to, tf) in (("nass", (0.05, 0.3)), (">=1mm/h", (1 / 6, 1.0))):
+                    for th, (to, tf) in (("nass", (0.05, 0.3)), (">=1mm/h", (1 / 6, 1.0)), (">=2.5", (2.5 / 6, 2.5))):
                         e = acc.setdefault((k, b, th), [0, 0, 0])
                         wo, wf = mm >= to, p >= tf
                         e[0] += wo and wf; e[1] += wo and not wf; e[2] += wf and not wo
     print("REGEN  (CSI / POD / FAR)")
-    for th in ("nass", ">=1mm/h"):
-        for k in ("rainy", "own", "model", "pure", "modelh", "modela", "modelpm", "opera", "noblend", "persist"):
+    for th in ("nass", ">=1mm/h", ">=2.5"):  # 2.5 mm/h since server-v2.53 (fake heavy cores: the "stark" end was unmeasured)
+        for k in ("rainy", "own", "model", "pure", "modelh", "modela", "modelpm", "cdf", "opera", "noblend", "persist"):
             # a shadow that was never wet was not recorded (zeros); the served forecasts and persistence always show,
             # so a dry day reads "Regenfälle 0" and missed rain shows as POD 0 (29.11.2026: the 28.11. report had an
             # empty section - every forecast dry, so nothing was printed at all)
