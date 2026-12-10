@@ -560,13 +560,13 @@
 <script src="vendor/leaflet.js"></script>
 <script src="vendor/maplibre-gl.js"></script>
 <script src="vendor/leaflet-maplibre-gl.js"></script>
-<script src="lang/de.js?v=1.67"></script>
-<script src="lang/en.js?v=1.67"></script>
+<script src="lang/de.js?v=1.68"></script>
+<script src="lang/en.js?v=1.68"></script>
 <script>
 "use strict";
 // v1.52: a radar that is out is hatched like every other area without radar (user 24.11.2026; the variants of
 // v1.51 are gone - the server keeps /api/radar/mask?kind=outage)
-const VERSION = "v1.67";
+const VERSION = "v1.68";
 // ---------- Language ----------
 // Texts live in lang/<code>.js (window.I18N[code]); German is the reference and the fallback for missing keys.
 // Adding a language: new file lang/<code>.js + its <script> tag above + its code in SUPPORTED.
@@ -1316,12 +1316,26 @@ function viewTiles(z, margin = 0) {
   }
   return out.sort((a, b) => a.d - b.d);
 }
-async function getJSON(url) {
+async function getJSON(url, ms = 25000) {
   const early = window.EARLY && window.EARLY[url]; // asked for already in <head> (returning visitor's place)
   if (early) { delete window.EARLY[url]; try { return await early; } catch {} }
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(r.status + " " + url);
-  return r.json();
+  // v1.68: never wait for ever - a hanging request (geocoder, a phone between cells) kept the place loading for minutes
+  const c = new AbortController(), timer = setTimeout(() => c.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: c.signal });
+    if (!r.ok) throw new Error(r.status + " " + url);
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+// v1.49: quick retries before giving up - one lost request (a phone between cells, a server restart) showed "the weather
+// model does not answer" and the next try came only 2 min later (user, 22.11.2026). v1.68: for the radar and the clouds too.
+async function retryLoad(f, req, waits = [1500, 4000]) {
+  for (let i = 0; ; i++) {
+    try { return await f(); } catch (e) {
+      if (i >= waits.length || req !== locRequest) throw e;
+      await new Promise((r) => setTimeout(r, waits[i]));
+    }
+  }
 }
 function loadImage(url) {
   return new Promise((resolve, reject) => {
@@ -1962,7 +1976,7 @@ async function reverseGeocode(loc, detail = false) {
     const part = detail && (a.district || a.locality);
     const name = part && city && part !== city ? `${part}, ${city}` : city || part || a.name || t("place.unknown");
     return { name, city, country: a.countrycode };
-  } catch { return { name: t("place.selected") }; }
+  } catch { return { name: t("place.selected"), failed: true }; }
 }
 
 // ---------- Data ----------
@@ -1978,10 +1992,15 @@ const OM_HOURS = "&past_hours=12&forecast_hours=170";
 const fromNow = (list) => { const h0 = Math.floor(Date.now() / 3600e3) * 3600e3; return list.filter((h) => h.ts >= h0); };
 function modelHours(h) {
   const out = [];
-  for (let i = 0; i + 1 < h.time.length; i++) out.push({
-    ts: h.time[i] * 1000, temp: h.temperature_2m[i], precip: h.precipitation[i + 1], cover: h.cloud_cover[i],
-    isDay: h.is_day[i], code: h.weather_code[i + 1],
-  });
+  for (let i = 0; i + 1 < h.time.length; i++) {
+    // v1.68: hours the model has no values for (a late run ends before day 7) are left out - as null they counted as
+    // 0 degrees, no cloud, dry: an invented cold and sunny last day (10.12.2026)
+    if (h.temperature_2m[i] == null || h.cloud_cover[i] == null || h.precipitation[i + 1] == null) continue;
+    out.push({
+      ts: h.time[i] * 1000, temp: h.temperature_2m[i], precip: h.precipitation[i + 1], cover: h.cloud_cover[i],
+      isDay: h.is_day[i], code: h.weather_code[i + 1],
+    });
+  }
   return out;
 }
 async function loadPoint(loc, req = locRequest) {
@@ -1993,17 +2012,7 @@ async function loadPoint(loc, req = locRequest) {
     `${OM_HOURS}&daily=sunrise,sunset&forecast_days=4&timezone=auto&timeformat=unixtime`;
   if (!state.picked) EARLY_URLS[0] = omFirstUrl(url, loc.lat, loc.lon);
   let d;
-  // v1.49: two quick retries before giving up - one lost request (a phone between cells, a server restart) showed
-  // "the weather model does not answer" and the next try came only 2 min later (user, 22.11.2026)
-  const retry = async (f, waits = [1500, 4000]) => {
-    for (let i = 0; ; i++) {
-      try { return await f(); } catch (e) {
-        if (i >= waits.length || req !== locRequest) throw e;
-        await new Promise((r) => setTimeout(r, waits[i]));
-      }
-    }
-  };
-  try { d = await retry(() => omJSON(url, loc.lat, loc.lon)); } catch (e) { // ours not reachable: the public one if /api/health says so
+  try { d = await retryLoad(() => omJSON(url, loc.lat, loc.lon), req); } catch (e) { // ours not reachable: the public one if /api/health says so
     await serverReady;
     if (url.startsWith(OM_BASE)) throw e;
     d = await getJSON(url.replace(/^.*?\/v1\//, `${OM_BASE}/v1/`));
@@ -2012,12 +2021,14 @@ async function loadPoint(loc, req = locRequest) {
   const m = d.minutely_15;
   // Steering wind at ~3 km height: fallback for how clouds move when the satellite gives no usable motion.
   const h = d.hourly;
-  state.wind = h ? { kmh: h.wind_speed_700hPa[0], from: h.wind_direction_700hPa[0] } : null;
+  const wi = h ? Math.max(0, h.time.findLastIndex((x) => x * 1000 <= Date.now())) : 0; // (the hours start 12 h back since v1.64)
+  state.wind = h ? { kmh: h.wind_speed_700hPa[wi], from: h.wind_direction_700hPa[wi] } : null;
   state.hoursAll = h ? modelHours(h) : [];
   state.hours = fromNow(state.hoursAll);
   const dl = d.daily;
-  state.sunEvents = dl ? [...dl.sunrise.map((t) => ({ ts: t * 1000, type: "rise" })), ...dl.sunset.map((t) => ({ ts: t * 1000, type: "set" }))]
-    .sort((a, b) => a.ts - b.ts) : [];
+  // polar night / midnight sun: Open-Meteo answers sunrise = sunset = midnight - no event (v1.68)
+  const up = dl ? dl.sunrise.map((r, i) => [r, dl.sunset[i]]).filter(([r, s]) => s > r) : [];
+  state.sunEvents = up.flatMap(([r, s]) => [{ ts: r * 1000, type: "rise" }, { ts: s * 1000, type: "set" }]).sort((a, b) => a.ts - b.ts);
   PLACE_TZ = d.timezone || tzFromLon(loc.lon);
   state.point = {
     loc, t: m.time.map((s) => s * 1000), temp: m.temperature_2m, precip: m.precipitation,
@@ -2027,21 +2038,37 @@ async function loadPoint(loc, req = locRequest) {
 // Clouds at the place from our server (full edition: Europe, EUMETSAT; Germany edition: Germany + border zone, DWD
 // satellite sunshine with a 2 h forecast; empty elsewhere or without the server).
 async function loadCloudPoint(loc, req = locRequest) {
-  state.cloudPoint = []; state.cloudFrames = [];
+  // v1.68: a failed request keeps the same place's last clouds for up to KEEP_MS (like loadRadarPoint)
+  if (!keepsLast(state.cloudGot, loc)) { state.cloudPoint = []; state.cloudFrames = []; state.cloudGot = null; }
   if (!API_BASE || SAT_STYLE !== "clouds") return; // (v1.26: no longer waits for /api/health, it needs nothing from it)
   try {
-    const url = `${SUN_BASE}/api/cloud/point?lat=${loc.lat}&lon=${loc.lon}`;
+    // ~1 km rounding like the rain (the privacy notice says "rounded"; and one answer per square for everybody)
+    const url = `${SUN_BASE}/api/cloud/point?lat=${loc.lat.toFixed(2)}&lon=${loc.lon.toFixed(2)}`;
     if (!state.picked) EARLY_URLS[2] = url;
-    const d = await getJSON(url);
+    const d = await retryLoad(() => getJSON(url, 12000), req, [1500]);
     if (req !== locRequest) return; // a newer place meanwhile (v1.32)
-    state.cloudPoint = d.series || []; state.cloudRef = d.ref; state.tileKey.cloud = d.ref;
-    state.cloudFrames = [];
-    if (!state.cloudPoint.length) { // outside the sunny area: the map still shows it (10.11.: it was empty)
+    let frames = [], ref = d.ref;
+    if (!(d.series || []).length) { // outside the sunny area: the map still shows it (10.11.: it was empty)
       const f = await getJSON(`${SUN_BASE}/api/cloud/frames`);
       if (req !== locRequest) return;
-      state.cloudFrames = f.frames || []; state.cloudRef = f.ref; state.tileKey.cloud = f.ref;
+      frames = f.frames || []; ref = f.ref;
     }
-  } catch {}
+    state.cloudPoint = d.series || []; state.cloudFrames = frames; state.cloudRef = ref; state.tileKey.cloud = ref;
+    state.cloudGot = { loc, at: Date.now() };
+  } catch { if (req === locRequest) loadFailed(); }
+}
+// v1.68: what a place got last (radar, clouds) stays on the map when a later request fails. Before, the old series was
+// dropped BEFORE asking, without a retry: one lost request (a phone waking up, a server restart) replaced the radar and
+// the clouds by a blurred weather-model picture for 5 minutes - rain or clouds that flashed up and vanished again.
+const KEEP_MS = 30 * 60e3;
+const keepsLast = (got, loc) => !!(got && sameLoc(got.loc, loc) && Date.now() - got.at < KEEP_MS);
+// After a failed load: try again soon (20 s, doubling up to 5 min), with one timer only.
+let failTimer = 0, failWait = 20e3, failReq = 0;
+function loadFailed() {
+  clearTimeout(failTimer);
+  failTimer = setTimeout(() => { if (!document.hidden) refreshAll(true); }, failWait);
+  if (failReq !== locRequest) failWait = Math.min(failWait * 2, 5 * 60e3); // once per load, however many parts failed
+  failReq = locRequest;
 }
 // DWD thunderstorm warnings at the place (our server; Germany).
 async function loadThunderPoint(loc, req = locRequest) {
@@ -2095,7 +2122,8 @@ async function countryOf(loc) {
 async function loadRadarPoint(loc, req = locRequest) {
   const now = Date.now(), iso = (t) => new Date(t).toISOString().slice(0, 19) + "Z";
   const stale = () => req !== locRequest; // a newer place was asked for meanwhile: write nothing (v1.32)
-  state.radarPoint = []; state.rainMapOnly = false; state.radarOut = false; state.radarEst = false;
+  const keep = keepsLast(state.radarGot, loc); // v1.68: a failed request keeps the same place's last radar (KEEP_MS)
+  if (!keep) { state.radarPoint = []; state.rainMapOnly = false; state.radarOut = false; state.radarEst = false; state.radarGot = null; }
   // Germany edition with our server: the server itself says whether a place is inside the radar area ("covered"),
   // so skip the country lookup (an extra round trip to the geocoder of up to ~1 s before the radar could load)
   const cc = DE_ONLY && API_BASE ? "DE" : await countryOf(loc);
@@ -2112,8 +2140,15 @@ async function loadRadarPoint(loc, req = locRequest) {
       // (v1.25: no longer waits for /api/health - the radar does not depend on it)
       const url = `${RADAR_BASE}/api/rain/point?lat=${loc.lat.toFixed(2)}&lon=${loc.lon.toFixed(2)}${RAIN_EU ? "&src=eu" : ""}${FC_OWN ? "&fc=own" : ""}`;
       if (!state.picked) EARLY_URLS[1] = url;
-      const d = await getJSON(url);
+      const d = await retryLoad(() => getJSON(url, 12000), req, [1500]);
       if (stale()) return;
+      // v1.68: no radar at the place and no series either (Europe / North America, server-v1.79): the radar map itself
+      // stays, with the model's values at the place (rainMapOnly) - before, the whole map became a model picture
+      if (d.covered === false && !(d.series || []).length) {
+        const f = await getJSON(`${RADAR_BASE}/api/rain/frames${FC_OWN ? "?fc=own" : ""}`, 12000);
+        if (stale()) return;
+        d.key = f.key; d.series = (f.frames || []).map((r) => ({ ts: r.ts, fc: r.fc, mmh: NaN }));
+      }
       // a place outside the radar area (Germany edition): the map still shows the German radar (10.11.: it was empty),
       // the place's own values then come from the weather model (rainMapOnly). The Europe / North America instances
       // answer covered:false outside their radar coverage too (server-v1.79); North America has no satellite
@@ -2128,7 +2163,12 @@ async function loadRadarPoint(loc, req = locRequest) {
       state.radarOut = !state.radarPoint.length && d.covered !== false;
       // no radar at this place: the values are the satellite estimate (own Europe picture) - the source line says so
       state.radarEst = est;
-    } catch { if (stale()) return; state.radarPoint = []; state.radarOut = navigator.onLine !== false; }
+      state.radarGot = { loc, at: Date.now() };
+    } catch {
+      if (stale()) return;
+      loadFailed();
+      if (!keep) { state.radarPoint = []; state.radarOut = navigator.onLine !== false; }
+    }
   }
   // Bright Sky only without our server: with it, places never go to third parties (privacy)
   if (!state.radarPoint.length && !API_BASE && (cc === "DE" || (cc ? false : inBox(DE_BOX, loc.lat, loc.lon)))) {
@@ -2257,6 +2297,9 @@ function sunElevation(ts, lat, lon) {
   return Math.asin(Math.sin(lat * rad) * Math.sin(dec) + Math.cos(lat * rad) * Math.cos(dec) * Math.cos(ha)) / rad;
 }
 
+// v1.68: where the radar says nothing about the kind of precipitation (the Europe and North America pictures; only the
+// Germany instance reads DWD's classification), the place's temperature does: until then all snow was called rain.
+const coldKind = (c) => (!EU_AREA || c == null || !Number.isFinite(c) ? undefined : c <= 0.5 ? "snow" : c <= 1.5 ? "sleet" : undefined);
 // Build all four timelines (rain/sun x 2 h/14 h) from the loaded series.
 function buildViews() {
   const now = Date.now(), p = state.point, R = state.radarPoint;
@@ -2282,7 +2325,7 @@ function buildViews() {
   // rain, 2 h: 5-minute radar frames (or the model outside radar coverage)
   // radar where available (never mixed with the model); the model only where there is no radar at all
   const short = R.length && state.rainMapOnly ? R.map((r) => ({ ts: r.ts, value: modelRain(r.ts), temp: temp(r.ts), map: { kind: state.radarSource, ts: r.ts, ref: r.ref } }))
-    : R.length ? R.map((r) => ({ ts: r.ts, value: r.mmh, ptype: r.kind, temp: temp(r.ts), map: { kind: state.radarSource, ts: r.ts, ref: r.ref } }))
+    : R.length ? R.map((r) => ({ ts: r.ts, value: r.mmh, ptype: r.kind || coldKind(temp(r.ts)), temp: temp(r.ts), map: { kind: state.radarSource, ts: r.ts, ref: r.ref } }))
     : steps(2).map((ts) => ({ ts, value: modelRain(ts), temp: temp(ts), map: { kind: "model" } }));
   state.views["rain-short"] = finish(short);
 
@@ -2783,12 +2826,15 @@ void main() {
   vec2 t = u_cell + v_uv * ${GL_DATA.size}.0;
   vec4 d = bicubic(t);  // kind and faint flag unsmoothed
   float q = classAt(t);
-  if (q < 0.6) discard;
+  // v1.68: dry pixels are WRITTEN transparent, not discarded. The tiles are drawn over each other (older runs and coarser
+  // zooms first) without blending: with discard the old run's rain stayed on the map wherever the new run was dry -
+  // after one refresh 16 % of the dry area showed rain at "now", 63 % at +60 min (audit 10.12.2026), until a pan
+  if (q < 0.6) { gl_FragColor = vec4(0.0); return; }
   float cls = clamp(floor(q), 1.0, 8.0);
   // smooth outer edge (dry -> class 1) over about one device pixel
   float fw = max(fwidth(q), 1e-4);
   float edge = clamp((q - 1.0) / fw + 0.5, 0.0, 1.0);
-  if (edge <= 0.0) discard;
+  if (edge <= 0.0) { gl_FragColor = vec4(0.0); return; }
   float kind = clamp(floor(d.g * 255.0 / 40.0 + 0.5), 0.0, 5.0);
   vec4 c = texture2D(u_pal, vec2((cls - 0.5) / 8.0, (kind + 0.5) / 6.0));
   // inner side of a boundary to a lower class (incl. dry): darker contour, as the server's pictures (the four
@@ -3028,7 +3074,7 @@ void main() {
   // inside this step's cell only (the cells beside it are other time steps)
   vec2 t = clamp(u_cell + v_uv * ${GL_CLOUD.size}.0, u_cell - u_m + 0.5, u_cell + ${GL_CLOUD.size}.0 + u_m - 0.5);
   vec4 d = texture2D(u_data, t / u_tex);
-  if (d.a < 0.5) discard; // outside the sunny area
+  if (d.a < 0.5) { gl_FragColor = vec4(0.0); return; } // outside the sunny area (written, not discarded: see GL_FS)
   vec2 w = u_off + vec2(gl_FragCoord.x, u_h - gl_FragCoord.y) / u_r - u_shift; // CSS pixels of the map
   float v = d.r;
   // rounder outlines: a 3 x 3 binomial blur (CLOUD_LOOKS); with the margin it reaches across the tile edge. Only a
@@ -3754,7 +3800,9 @@ function hoursWithRadar(list) {
     if (v.length < 9) return h;
     const mm = v.reduce((a, q) => a + q.mmh, 0) / v.length;
     const wetCode = (h.code >= 51 && h.code <= 67) || (h.code >= 71 && h.code <= 86) || h.code >= 95;
-    return { ...h, precip: mm, code: mm < 0.1 && wetCode ? (h.cover >= 80 ? 3 : 2) : h.code, radar: true };
+    // v1.68: the radar is wet where the model was dry: flakes, not drops, at freezing temperatures
+    const cold = mm >= 0.1 && !wetCode ? { snow: mm >= 1 ? 73 : 71, sleet: 66 }[coldKind(h.temp)] : null;
+    return { ...h, precip: mm, code: cold || (mm < 0.1 && wetCode ? (h.cover >= 80 ? 3 : 2) : h.code), radar: true };
   });
 }
 function renderHours() {
@@ -3882,10 +3930,11 @@ function applyView() {
 }
 document.getElementById("modeRain").addEventListener("click", () => { state.mode = "rain"; applyView(); });
 document.getElementById("modeSun").addEventListener("click", () => { state.mode = "sun"; applyView(); });
-document.getElementById("refresh").addEventListener("click", refreshAll);
+document.getElementById("refresh").addEventListener("click", () => refreshAll());
 document.getElementById("locate").addEventListener("click", async () => {
   const loc = (await getPosition()) || state.home;
-  state.home = loc;
+  if (!loc) return; // (a landing page without a place, location denied)
+  state.home = loc; state.guest = null;
   youAreHere.setLatLng([loc.lat, loc.lon]);
   map.setView([loc.lat, loc.lon], Math.max(map.getZoom(), startZoom())); // v1.44: at least the start view (was 11)
   await setLocation(loc, false);
@@ -3959,7 +4008,7 @@ async function setLocation(loc, picked, knownName) {
       if (!same) state.point = { loc, t: [], temp: [], precip: [], cover: [], isDay: [] };
       if (!same) state.hours = state.hoursAll = [];
       toast(t("toast.modelDown"));
-      setTimeout(() => { if (state.loc === loc) refreshAll(); }, 2 * 60e3);
+      loadFailed(); // (v1.68: one timer - every failed load started its own, they added up to a storm)
     } else if (document.getElementById("toast").textContent === t("toast.modelDown")) hideToast();
   } catch (err) {
     document.getElementById("summary").textContent = t("summary.error");
@@ -3969,6 +4018,7 @@ async function setLocation(loc, picked, knownName) {
     placeLoading--;
   }
   if (req !== locRequest) return; // a newer request won
+  if (failReq !== req) failWait = 20e3; // everything arrived
   buildViews();
   // the map first, the place name when it is in (v1.25: before, the map waited for the name too)
   if (needsGrid()) loadGrid();
@@ -3984,8 +4034,11 @@ async function setLocation(loc, picked, knownName) {
   updateHeader();
   // a landing page's place (window.PRESET) is not the user's home: do not remember it for the next visit
   const preset = window.PRESET && Math.abs(loc.lat - window.PRESET.lat) < 1e-6 && Math.abs(loc.lon - window.PRESET.lon) < 1e-6;
-  if (!picked && !preset) {
-    try { localStorage.setItem("rainy.last", JSON.stringify({ lat: loc.lat, lon: loc.lon, name, zoom: map.getZoom(), early: EARLY_URLS })); } catch {}
+  // nor the overview shown when there is no radar, nor a shared link's place (v1.68: "Deutschland" became the home)
+  if (!picked && !preset && !(state.guest && sameLoc(state.guest, loc))) {
+    // a name the geocoder did not give is asked for again at the next start
+    const known = name === t("place.selected") ? undefined : name;
+    try { localStorage.setItem("rainy.last", JSON.stringify({ lat: loc.lat, lon: loc.lon, name: known, zoom: map.getZoom(), early: EARLY_URLS })); } catch {}
   }
 }
 
@@ -4790,17 +4843,35 @@ if (API_BASE) { // in the background: the map and radar never wait for it
 }
 
 // Reload everything: point data, radar and satellite frames, model grid.
-async function refreshAll() {
-  const btn = document.getElementById("refresh");
+// auto (v1.68): the 5-minute refresh and the one at wake-up - the chosen time step and a running playback stay.
+async function refreshAll(auto = false) {
+  if (!state.loc) return;
+  clearTimeout(failTimer);
+  const btn = document.getElementById("refresh"), playing = auto && !!state.playing;
   btn.classList.add("spin");
   clearImgFrames();
   loadThunderLayers();
   state.satLatest = null;
   nowcast.base = null; nowcast.motionFor = null;
-  for (const v of Object.values(state.views)) v.idx = v.nowIdx;
+  if (!auto) for (const v of Object.values(state.views)) v.idx = v.nowIdx; // (else buildViews keeps a chosen time)
   await setLocation(state.loc, state.picked, state.placeName);
+  updateNodata(); // v1.68: a radar that dropped out or came back shows without a pan
   btn.classList.remove("spin");
+  if (playing && !state.playing) play();
 }
+// v1.68: a phone stops all timers while the app is in the background - coming back it showed hours-old radar as "now"
+// for up to 5 minutes. Now it reloads at once when it becomes visible (or online) again and its data are older than 2
+// min; hidden tabs load nothing (~2 MB every 5 min each).
+function refreshIfOld() {
+  if (document.hidden || !state.loc || placeLoading) return;
+  const age = Date.now() - Math.max(state.radarGot ? state.radarGot.at : 0, state.refreshedAt || 0);
+  if (age < 2 * 60e3) return;
+  state.refreshedAt = Date.now();
+  refreshAll(age < 10 * 60e3); // away for longer: back to "now"
+}
+document.addEventListener("visibilitychange", refreshIfOld);
+window.addEventListener("pageshow", refreshIfOld);
+window.addEventListener("online", () => { state.refreshedAt = 0; refreshIfOld(); });
 
 try {
   const saved = localStorage.getItem("rainy.hours") ?? (localStorage.getItem("rainy.hoursOpen") === "1" ? "24h" : "");
@@ -4841,8 +4912,11 @@ try {
     : { lat: 51.16, lon: 10.45, zoom: 6, name: t("place.germany") };
   // (v1.32: in the Europe / North America area a place outside the radar coverage keeps its place - the model gives
   // its rain - instead of jumping to the overview; only no radar data at all still opens it)
-  const outsideRadar = () => DE_ONLY && API_BASE && (!state.radarPoint.length || (state.rainMapOnly && !EU_AREA)) && !params.has("lat");
+  // (v1.68: in the Europe / North America area never: there one failed request, or a place without radar - Istanbul,
+  // Athens, the Canaries -, opened "Deutschland" with that place's weather and kept it as the home)
+  const outsideRadar = () => DE_ONLY && API_BASE && !EU_AREA && (!state.radarPoint.length || state.rainMapOnly) && !params.has("lat");
   async function showGermany() {
+    state.guest = { lat: GERMANY_VIEW.lat, lon: GERMANY_VIEW.lon };
     map.setView([GERMANY_VIEW.lat, GERMANY_VIEW.lon], GERMANY_VIEW.zoom, { animate: false });
     await setLocation({ lat: GERMANY_VIEW.lat, lon: GERMANY_VIEW.lon }, false, GERMANY_VIEW.name);
   }
@@ -4866,6 +4940,7 @@ try {
         { lat: loc.lat, lon: loc.lon, picked: false })) return;
   if (loc && !AREA_SWITCH && (!cached || map.distance([loc.lat, loc.lon], [cached.lat, cached.lon]) > 1000)) {
     state.home = loc;
+    if (params.has("lat")) state.guest = loc; // a shared link's place
     youAreHere.setLatLng([loc.lat, loc.lon]);
     // v1.25: map and data at once - the place name is looked up meanwhile (before, the data only started after it)
     const placeP = Promise.race([reverseGeocode(loc), new Promise((r) => setTimeout(() => r(null), 1500))]);
@@ -4881,9 +4956,14 @@ try {
       renderFrame(); drawChart();
     }
   }
+  if (!state.loc) { // a landing page panned to the other area: no place there yet - the middle of the map (v1.68)
+    const c = map.getCenter();
+    pickedMarker.setLatLng(c).addTo(map);
+    await setLocation({ lat: c.lat, lon: c.lng }, true);
+  }
   if (state.mode === "sun") applyView();
   areaWatch = true;
-  setInterval(refreshAll, 5 * 60e3);
+  setInterval(() => { if (!document.hidden) refreshAll(true); }, 5 * 60e3);
 })();
 </script>
 </body>
