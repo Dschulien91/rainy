@@ -135,6 +135,17 @@ IR_FALLBACK_MS = 30 * 60_000
 SIDIN_RE = r"SIDin(\d{12})FDv3\.nc(?!\.)"
 CTH15_RE = r"CTHin(\d{12})\.nc\.bz2"
 SIDIN_F = 0.4
+# Beyond SIDhr's area (35.5-59.8 N, 13 W-26 E) the Europe map had only EUMETSAT's yes/no cloud mask by day: thin cloud
+# counted as overcast there, and a dead-straight edge stood at 26 E all day (audit 10.12.2026: Bucharest and Istanbul
+# overcast while the airports reported clear; jump in the shown sun .15-.30 on the line, .03 beside it). DWD's 10-min
+# full-disc file SIDin<T>EAv4 (38 S-65 N, 20 W-60 E, 0.025 deg, 12.8 MB, listed ~6 min after SIDhr) has the same DNI
+# (10.12. 12:50Z, 1.1 million pixels in both: correlation .997, sunny or not agree .987, also at 23-26 E and at a low
+# sun). Every slot takes the newest one at most EXT_MAX_MS old - normally 10 min - as clear-sky index for the pixels
+# SIDhr does not have; it also stands in for SIDhr itself in _ir_fallback. SUNNY_EXT=0: off (server-v2.58).
+EXT_RE = r"SIDin(\d{12})EAv4\.nc\.bz2"
+EXT_MAX_MS = 30 * 60_000
+EXT_BOX = (34.0, 66.0, -20.0, 34.0)  # lat min, lat max, lon min, lon max read from it
+SUNNY_EXT = os.environ.get("SUNNY_EXT", "1") != "0"
 # sun geometry
 SUN_ELEV = 3.0                 # below: no sunshine (the beam is too weak and the retrieval unreliable)
 DAY_ELEV = 8.0                 # above: k from DNI alone; between SUN_ELEV and DAY_ELEV it fades into the IR cloud top height
@@ -444,18 +455,23 @@ def cth_clear_share(data):
     return float((a[ok] == 0).mean()) if ok.any() else None
 
 
-def read_nc(data, names, bad_share=False):
+def read_nc(data, names, bad_share=False, box=None):
     """(lat, lon, {name: float32 grid with NaN for fill values}) of a (bz2) netCDF3 file with a regular lat/lon grid.
+    box: only (lat min, lat max, lon min, lon max) of it.
     Values outside the variable's valid_range are NaN too (unscaled variables only, see CTH_BAD_MAX); bad_share adds
     {name + "_bad": share of such values}."""
     if data[:3] == b"BZh":
         data = bz2.decompress(data)
     f = netcdf_file(io.BytesIO(data), "r", mmap=False)
     lat, lon = np.array(f.variables["lat"][:], np.float64), np.array(f.variables["lon"][:], np.float64)
-    out = {}
+    out, part = {}, (slice(None), slice(None))
+    if box is not None:
+        r, c = np.flatnonzero((lat >= box[0]) & (lat <= box[1])), np.flatnonzero((lon >= box[2]) & (lon <= box[3]))
+        part = (slice(r[0], r[-1] + 1), slice(c[0], c[-1] + 1))
+        lat, lon = lat[part[0]], lon[part[1]]
     for n in names:
         v = f.variables[n]
-        a = np.array(v[0] if len(v.shape) == 3 else v[:], np.float32)
+        a = np.array((v[0] if len(v.shape) == 3 else v[:])[part], np.float32)
         fill = getattr(v, "_FillValue", None)
         if fill is not None:
             a[a == float(fill)] = np.nan
@@ -1359,6 +1375,7 @@ class SunnyDE:
         self._sid_seen = {}                         # slot -> time.time() its SIDhr file was first listed (_wait_cth)
         self._cth_bad = {}                          # CTH file name -> time.time() it was first seen broken (_cth_pick)
         self.ir_only = set()                        # slots made from the CTH file alone (DWD's SIDhr late, IR_FALLBACK)
+        self._ext = None                            # (slot, DNI on the grid) of the newest wide file (EXT_RE)
         self._metar = {}                            # METAR station -> (lat, lon, time ms, fog, sky), Europe only
         self._metar_sky = {}                        # (station, time ms) -> (lat, lon, sky) for METAR_NIGHT, 4 h
         self._k_fog = None                          # (slot, k with the METAR fog cap) of the last ingest, or None
@@ -1435,6 +1452,13 @@ class SunnyDE:
             # the same with the other low-sun factor, for the shadow "lowf03" / "lowf10" (see LOW_F)
             k_dni_o = (np.where(e >= SUN_ELEV, np.clip(dni / clear_dni(e, self.low_f_shadow), 0, K_MAX), np.nan)
                        .astype(np.float32) if self.low_f_shadow != self.low_f else None)
+            if self._ext is not None and 0 <= ts - self._ext[0] <= EXT_MAX_MS:  # beyond SIDhr's area (EXT_RE)
+                t_x, dni_x = self._ext
+                e_x = self.elev(t_x)
+                gap = ~np.isfinite(k_dni) & (e >= SUN_ELEV) & (e_x >= SUN_ELEV) & np.isfinite(dni_x)
+                for kk, f in ((k_dni, self.low_f), (k_dni_o, self.low_f_shadow)):
+                    if kk is not None:
+                        kk[gap] = np.clip(dni_x[gap] / clear_dni(e_x[gap], f), 0, K_MAX)
         k_ir, low = None, None
         diag = {}  # clear shares of the inputs at a low sun (server-v2.38, see _slot_diag)
         clear = lambda a: round(float(np.nanmean(a[ins] >= 0.5)), 3) if a is not None and np.isfinite(a[ins]).any() else None
@@ -1972,6 +1996,23 @@ class SunnyDE:
         text = self.fetch(url, timeout=60).decode("latin-1")
         return {stamp_ts(s): name for name, s in ((m.group(0), m.group(1)) for m in re.finditer(pattern, text))}
 
+    def _load_ext(self, t):
+        """The newest wide DNI file (EXT_RE) for slot t, read into self._ext; never an error for the slot."""
+        if not SUNNY_EXT or not self.area or float(self.elev(t).max()) < SUN_ELEV:
+            return
+        try:
+            files = self._listing(SID_URL, EXT_RE)
+            c = max((x for x in files if 0 <= t - x <= EXT_MAX_MS), default=None)
+            if c is None or (self._ext is not None and self._ext[0] == c):
+                return
+            t0 = time.time()
+            lat, lon, v = read_nc(self.fetch(SID_URL + files[c], timeout=180), ["DNI"], box=EXT_BOX)
+            first, self._ext = self._ext is None, (c, self.grid.regrid(lat, lon, v["DNI"], sigma=(0.6, 0.4)))
+            if first:
+                self.log(f"sunny: DNI beyond SIDhr's area from {files[c]} ({time.time() - t0:.1f} s)")
+        except Exception as ex:
+            self.log(f"sunny: wide DNI file failed: {ex}")
+
     def _wait_cth(self, t, e):
         """True: leave slot t for a later round because its own CTH file is not out yet. At night the SIDhr file comes
         ~6 min before the CTHin file of the same slot (20.11.2026: SIDhr 18:00 at 18:16:33, CTHin 18:00 at 18:22:16):
@@ -2046,6 +2087,7 @@ class SunnyDE:
                 except Exception as ex:
                     self.log(f"sunny: CTH failed: {ex}")
             data = self.fetch(SID_URL + sids[t], timeout=120)
+            self._load_ext(t)
             if t < (self.ref or 0):  # an older slot that arrived late: history only, no forecast from it
                 k, share, disp = self.ingest(t, data, cth)
                 self._slot_diag(t)
@@ -2079,23 +2121,24 @@ class SunnyDE:
         cths = self._listing(CTH_URL, r"CTHin(\d{12})nEU\.nc\.bz2")
         cth15 = self._listing(CTH_URL, CTH15_RE)
         sidin = self._listing(SID_URL, SIDIN_RE)
-        have = {t for t in set(cths) | set(cth15) | set(sidin) if t % STEP_MS == 0}  # 15-min files: :00 and :30
+        wide = self._listing(SID_URL, EXT_RE) if SUNNY_EXT else {}  # the 10-min full-disc file: the same DNI as SIDhr's
+        have = {t for t in set(cths) | set(cth15) | set(sidin) | set(wide) if t % STEP_MS == 0}  # 15-min files: :00 and :30
         if not have or max(have) - newest_sid < IR_FALLBACK_MS:
             return 0
         want = [t for t in sorted(have) if t > newest_sid and t not in self.obs and t not in self.skipped
                 and t > (self.ref or 0) and t > max(have) - OBS_KEEP_MS]
         n, kinds = 0, set()
         for t in want[-7:]:
-            sid = (self.fetch(SID_URL + sidin[t], timeout=180)
-                   if t in sidin and float(np.nanmax(self.elev(t))) >= SUN_ELEV else None)
+            src = wide.get(t) or sidin.get(t)
+            sid = self.fetch(SID_URL + src, timeout=180) if src and float(np.nanmax(self.elev(t))) >= SUN_ELEV else None
             names = [(t, n) for n in (cths.get(t), cth15.get(t)) if n]  # the 10-min file, else the 15-min one
             cth = self._cth_pick(t, names, False)[0] if names else None  # (CTH_CLEAR_MIN)
             if sid is None and cth is None:  # only a SIDin file, and the sun is down: nothing to make it from
                 continue
             self.ir_only.add(t)
-            if self.add_slot(t, sid, cth, sidin=sid is not None):
+            if self.add_slot(t, sid, cth, sidin=sid is not None and t not in wide):
                 n += 1
-                kinds.add("15-min SID" if sid is not None else "model / cloud tops")
+                kinds.add("model / cloud tops" if sid is None else "full-disc DNI" if t in wide else "15-min SID")
             else:
                 self.ir_only.discard(t)
         self.ir_only = {t for t in self.ir_only if t > now - OBS_KEEP_MS}
