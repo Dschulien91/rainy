@@ -9,6 +9,8 @@ each instance from the shared verify_log (monitor.py writes one every 5 min) and
   - a rain radar image older than 25 min, or none (normal: 5-10 min)
   - a sunny image older than 50 min, or none (normal: 20-28 min)
   - more than 3 server starts in 30 min (crash loop)
+  - a country that lost most of its radars in the European composite for over an hour (server-v2.55; 09.12.2026: all
+    14 Spanish radars stopped, half of Spain hatched for a day, and no message came)
 A problem that is still there at the next check (so not the 1-2 minutes after a deploy) is sent as a push message to
 the operator devices: the push subscriptions of the accounts listed in DATA_DIR/operators.txt (user ids, one per
 line; without the file: account 1, the first one created). Sent again every 6 h while it lasts, and once more when it
@@ -38,6 +40,14 @@ NAMES = {"de": "Deutschland", "eu": "Europa", "eun": "Europa (eigenes Modell)", 
 # the third and fourth instance write their verify_log into these subfolders (edition "eu" in their rows)
 SUBDIRS = {"eun": "eun", "na": "na"}
 NO_SUNNY = ("eun", "na")
+RADARS_MIN, RADARS_MIN_SMALL = 60, 180   # minutes without a country's radars: from 3 radars on / fewer
+RADARS_AGAIN_S = 24 * 3600               # usually the country's own outage: a reminder once a day is enough
+COUNTRIES = {"at": "Österreich", "ba": "Bosnien", "be": "Belgien", "bg": "Bulgarien", "ch": "Schweiz", "cz": "Tschechien",
+             "de": "Deutschland", "dk": "Dänemark", "ee": "Estland", "es": "Spanien", "fi": "Finnland", "fr": "Frankreich",
+             "gr": "Griechenland", "hr": "Kroatien", "hu": "Ungarn", "ie": "Irland", "is": "Island", "it": "Italien",
+             "lt": "Litauen", "lu": "Luxemburg", "lv": "Lettland", "md": "Moldau", "mt": "Malta", "nl": "Niederlande",
+             "no": "Norwegen", "pl": "Polen", "pt": "Portugal", "ro": "Rumänien", "rs": "Serbien", "se": "Schweden",
+             "si": "Slowenien", "sk": "Slowakei", "ua": "Ukraine", "uk": "Großbritannien"}
 
 
 def _rows(name, days=2, sub=None):
@@ -87,6 +97,11 @@ def problems(now=None, editions=("de", "eu", "eun", "na")):
             limit = SOURCE_MAX_MIN.get(src.split(":")[0], SOURCE_MAX_MIN["default"])  # "warn:nws" -> "warn"
             if age is None or age > limit:
                 out[f"{ed}:src:{src}"] = f"{name}: Quelle {src} seit {int(age)} Min. ohne neue Daten" if age is not None                     else f"{name}: Quelle {src} hat keine Daten"
+        if ed == "eu":  # the own picture uses the same OPERA composite: reported once
+            for cc, (gone, known, mins) in sorted((r.get("radars_gone") or {}).items()):
+                if mins >= (RADARS_MIN if gone >= 3 else RADARS_MIN_SMALL):
+                    since = f"{mins // 60} Std." if mins >= 120 else f"{mins} Min."
+                    out[f"eu:radars:{cc}"] = f"Europa: Regenradar {COUNTRIES.get(cc, cc.upper())} fehlt seit {since} ({gone} von {known} Radaren)"
     starts = {}
     for r in _rows("starts") + [r for sub in SUBDIRS.values() for r in _rows("starts", sub=sub)]:
         if now - r["ts"] / 1000 < STARTS_WINDOW_S:
@@ -128,14 +143,15 @@ class OpsWatch:
         cur = problems(now)
         hour = datetime.fromtimestamp(now, ZoneInfo("Europe/Berlin")).hour
         if 7 <= hour < 23:
-            due = [k for k in cur if k in self.seen and now - self.sent.get(k, 0) > AGAIN_S]
+            due = [k for k in cur if k in self.seen
+                   and now - self.sent.get(k, 0) > (RADARS_AGAIN_S if ":radars:" in k else AGAIN_S)]
             if due:
                 self.push("rainy: Störung", " · ".join(cur[k] for k in due))
                 for k in due:
                     self.sent[k] = now
             gone = [k for k in self.sent if k not in cur]
             if gone:
-                self.push("rainy: wieder in Ordnung", " · ".join(re.split(r" seit | hat keine | meldet sich | startet ", self.seen.get(k, k))[0] for k in gone))
+                self.push("rainy: wieder in Ordnung", " · ".join(re.split(r" fehlt seit | seit | hat keine | meldet sich | startet ", self.seen.get(k, k))[0] for k in gone))
                 for k in gone:
                     del self.sent[k]
         self.seen = {**{k: v for k, v in self.seen.items() if k in self.sent}, **cur}

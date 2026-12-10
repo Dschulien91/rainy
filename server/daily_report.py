@@ -232,8 +232,13 @@ def radars(hs):
     mins = Counter(c for r in rows for c in r)
     if not mins:
         return ["  Radare im europäischen Verbund: keins ausgefallen"]
-    return ["  Radare im europäischen Verbund ausgefallen (Gebiet schraffiert): "
-            + ", ".join(f"{c} {5 * n} min" for c, n in mins.most_common())]
+    out = ["  Radare im europäischen Verbund ausgefallen (Gebiet schraffiert): "
+           + ", ".join(f"{c} {5 * n} min" for c, n in mins.most_common())]
+    gone = Counter(cc for r in hs for cc in (r.get("radars_gone") or {}))  # whole countries (server-v2.55)
+    for cc, n in gone.most_common():
+        if n >= 12:
+            out.append(f"  !! {cc}: die meisten Radare des Landes fehlten {5 * n} min")
+    return out
 
 
 def weather_model(hs):

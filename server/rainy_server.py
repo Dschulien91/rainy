@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.54"
+VERSION = "server-v2.55"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -1718,6 +1718,7 @@ class EuropeOpera(Region):
         self.spokes = spokes.SpokeFilter(self.KM_PER_PX, spokes.sites(self, mosaic.merc))
         self.spoke_log = {}  # radar code -> when its line was last logged
         self.spoke_last = None  # (time step, [(length km, radar code, (col, row))]) of the newest image
+        self.load_nodes()
         self.state_lock, self.saved_filled = threading.Lock(), set()
         self.gadj = None
         if GAUGE_ADJUST and not NA:
@@ -1804,10 +1805,48 @@ class EuropeOpera(Region):
     # NE Romania and Moldova) left the composite at 11:20Z; OPERA marks its area "no data", the map hatches it and the
     # place forecast switches to the weather model, but nobody knew. Now a radar that leaves (or comes back) is logged
     # and the health rows carry the missing ones for the daily report ("Radare ... ausgefallen").
-    NODE_KEEP_MS = 6 * 3600_000   # a radar unseen for longer is no longer expected (decommissioned, seasonal)
+    # A radar unseen for longer is no longer expected (decommissioned, seasonal). 6 h until server-v2.54: on 09.12.2026
+    # all 14 Spanish radars stopped at 11:15Z, at 17:15Z the watch forgot them, logged "back in the composite" and the
+    # daily report showed "365 min" - and after every restart it knew nothing (the list lived in memory only).
+    NODE_KEEP_MS = 7 * 86400_000
     node_seen = None              # {radar code: newest image time (ms) it was in}
     node_ts = 0                   # the newest image the watch has seen (images can load out of order)
-    nodes_missing = ()            # radars of the last 6 h that are not in the newest image
+    nodes_missing = ()            # radars of the last NODE_KEEP_MS that are not in the newest image
+
+    def load_nodes(self):
+        """The radar watch's memory from before the restart (STATE_DIR/nodes.json)."""
+        try:
+            with open(os.path.join(self.STATE_DIR, "nodes.json")) as f:
+                j = json.load(f)
+            self.node_seen = {str(c): int(t) for c, t in j["seen"].items()}
+            self.node_ts = int(j["ts"])
+            self.nodes_missing = tuple(sorted(c for c, t in self.node_seen.items()
+                                              if t < self.node_ts and self.node_ts - t <= self.NODE_KEEP_MS))
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
+            pass  # first start: everything is new
+
+    def save_nodes(self):
+        if not self.STATE_DIR:
+            return
+        os.makedirs(self.STATE_DIR, exist_ok=True)
+        tmp = os.path.join(self.STATE_DIR, "tmp_nodes.json")
+        with open(tmp, "w") as f:
+            json.dump({"ts": self.node_ts, "seen": self.node_seen}, f)
+        os.replace(tmp, os.path.join(self.STATE_DIR, "nodes.json"))
+
+    def radars_gone(self):
+        """Countries that lost most of their radars: {"es": [missing, known, minutes since the last of them was seen]}
+        (the codes start with the country's two letters). For the operator's alarm (opswatch.py)."""
+        out, seen = {}, dict(self.node_seen or {})  # a copy: the radar thread writes to it
+        for cc in {c[:2] for c in self.nodes_missing}:
+            known = [c for c in seen if c[:2] == cc]
+            gone = [c for c in self.nodes_missing if c[:2] == cc and c in seen]
+            if gone and len(gone) >= 0.6 * len(known):
+                # the time when the share of missing radars reached 60 % = the k-th radar's last image
+                k = max(1, math.ceil(0.6 * len(known)))
+                since = sorted(seen[c] for c in gone)[k - 1]
+                out[cc] = [len(gone), len(known), int((time.time() * 1000 - since) // 60_000)]
+        return out
 
     def watch_nodes(self, url, nodes):
         try:
@@ -1824,11 +1863,14 @@ class EuropeOpera(Region):
                 hhmm = f"{datetime.fromtimestamp(ts / 1000, timezone.utc):%H:%MZ}"
                 for c in sorted(set(missing) - set(self.nodes_missing)):
                     log(f"radar {c} left the OPERA composite at {hhmm} (its area shows no data)")
-                for c in sorted(set(self.nodes_missing) - set(missing)):
+                for c in sorted(set(self.nodes_missing) & codes):
                     log(f"radar {c} is back in the OPERA composite at {hhmm}")
-            self.node_seen, self.node_ts, self.nodes_missing = seen, ts, tuple(missing)
+                for c in sorted(set(self.nodes_missing) - set(missing) - codes):
+                    log(f"radar {c} has not been in the OPERA composite for {self.NODE_KEEP_MS // 86400_000} days - no longer expected")
             for c in [c for c, t in seen.items() if ts - t > self.NODE_KEEP_MS]:
                 del seen[c]
+            self.node_seen, self.node_ts, self.nodes_missing = seen, ts, tuple(missing)
+            self.save_nodes()
         except Exception as e:  # never lose an image over the watch
             log(f"radar watch failed: {e}")
 
@@ -2764,6 +2806,9 @@ def monitor_status():
         out.update(om_probe_take())  # "om" / "om_pub": weather model probes since the last row (server-v1.86)
     elif not NA and REGIONS["eu"].node_seen is not None:  # radars missing from the newest OPERA image (server-v1.91)
         out["radars_out"] = list(REGIONS["eu"].nodes_missing)
+        gone = REGIONS["eu"].radars_gone()
+        if gone:
+            out["radars_gone"] = gone  # whole countries without radar (server-v2.55)
         dead = {l.name: len(l.dead) for l in getattr(REGIONS["eu"], "layers", []) if getattr(l, "dead", None)}
         if dead:
             out["layer_radars_out"] = dead  # national layers: boxes of a dropped-out radar (national.COLLAPSE_MIN)
