@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.55"
+VERSION = "server-v2.56"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -1203,9 +1203,11 @@ class Region:
     OUT_DOWN = 4
     OUT_KEEP_MIN = 6 * 60
     SPROG_THR = 0.1   # S-PROG's rain / no rain threshold (mm/h)
+    LOAD_TRIES = 5    # polls (1 min) after which an unreadable image is only tried again every 10 min
 
     def __init__(self):
         self.lock = threading.Lock()
+        self.load_failed = {}  # step -> (failed reads of its image, time of the last one)
         self.obs, self.fc, self.ref = {}, {}, None
         self.filled = set()  # steps in obs that are a forecast standing in for a missing image
         self.bridged = {}    # step -> uint8 grid: >0 where a dropped-out radar's area was bridged (BRIDGE_GAPS)
@@ -1283,9 +1285,27 @@ class Region:
         listed = self.list_times()
         self.src_newest = max(listed, default=None)  # the newest step the source offers (source watch)
         avail = {t: s for t, s in listed.items() if t > cutoff}
-        new = [t for t in sorted(avail) if t not in self.obs or t in self.filled or self.replace_obs(t, avail[t])]
-        for t in new:
-            g = self.load(avail[t]).astype(np.float16)  # half the memory; plenty precise for rain rates
+        new, failed = [], None
+        self.load_failed = {t: v for t, v in self.load_failed.items() if t in avail}
+        for t in sorted(avail):
+            if not (t not in self.obs or t in self.filled or self.replace_obs(t, avail[t])):
+                continue
+            tries, last_try = self.load_failed.get(t, (0, 0))
+            if tries >= self.LOAD_TRIES and now - last_try < 10 * 60_000:
+                continue
+            # server-v2.56: one image that cannot be read (cut off, 404, broken HDF5) used to raise here on every poll,
+            # before any newer image was reached - the whole map would have stood still until the image left the 75 min
+            # window. Now the others go on, and the step counts as missing meanwhile (FILL_GAPS / BRIDGE_GAPS).
+            try:
+                g = self.load(avail[t]).astype(np.float16)  # half the memory; plenty precise for rain rates
+            except Exception as e:
+                failed = e
+                self.load_failed[t] = (tries + 1, now)
+                if tries + 1 in (1, self.LOAD_TRIES):
+                    log(f"{self.name}: image {datetime.fromtimestamp(t / 1000, timezone.utc):%H:%MZ} not readable ({tries + 1}x): {e}")
+                continue
+            new.append(t)
+            self.load_failed.pop(t, None)
             with self.lock:
                 self.obs[t] = g
                 self.filled.discard(t)
@@ -1294,6 +1314,8 @@ class Region:
                     self.bridge(t)
                 self.note_coverage(t)
         if not new:
+            if failed is not None and not self.obs:
+                raise failed  # nothing to show at all: the update loop logs where it failed
             return 0
         with self.lock:
             for t in list(self.obs):
@@ -1472,9 +1494,12 @@ class EuropeOpera(Region):
     name, credit = "eu", "EUMETNET OPERA"
     # The provider's two open buckets with the same layout: the regular one, and the backup it moves to when its cloud
     # provider has trouble (11.11.2026 20:10 UTC onwards the regular bucket got no new files for a day and the map was
-    # hatched; the backup had them all along). Each image is taken from the first bucket that lists it.
-    BUCKETS = ("https://s3.waw3-1.cloudferro.com/openradar-24h",
+    # hatched; the backup had them all along). Each image is taken from the first bucket that lists it, and from the
+    # other one when that download fails. Since 08.12.2026 the regular one is EUMETSAT's (EUMETNET moved the service;
+    # the old CloudFerro bucket gets nothing any more - until server-v2.55 all of Europe hung on the backup alone).
+    BUCKETS = ("https://s3.r1.cloud.eumetsat.int/openradar-24h",
                "https://object-store.os-api.cci1.ecmwf.int/openradar-24h-backup")
+    LIST_H = 3   # only the images of the last hours are listed (the map keeps 75 min)
     LAEA = "+proj=laea +lat_0=55.0 +lon_0=10.0 +x_0=1950000.0 +y_0=-2100000.0 +units=m +ellps=WGS84"
     CELL, NY, NX = 1000.0 * EU_KM, 4400 // EU_KM, 3800 // EU_KM   # OPERA's 1 km grid, kept at EU_KM km
     KM_PER_PX = float(EU_KM)
@@ -1772,13 +1797,17 @@ class EuropeOpera(Region):
 
     def list_times(self):
         now = datetime.now(timezone.utc)
-        days = [now] + ([now - timedelta(days=1)] if now.hour == 0 else [])
+        # From LIST_H hours ago on (S3 "marker"): a whole day is 960 file names (10.12.2026), a listing holds at most
+        # 1000 sorted by time - one more product in the bucket and the newest images would be cut off every evening.
+        start = now - timedelta(hours=self.LIST_H)
         out = {}
         failed = []
         for bucket in self.BUCKETS:
-            for day in days:
+            for day in sorted({start.date(), now.date()}):
+                prefix = f"{day:%Y/%m/%d}/OPERA/COMP/"
+                marker = f"&marker={prefix}OPERA%40{start:%Y%m%dT%H%M}" if day == start.date() else ""
                 try:
-                    xml = fetch(f"{bucket}/?prefix={day:%Y/%m/%d}/OPERA/COMP/&max-keys=1000").decode()
+                    xml = fetch(f"{bucket}/?prefix={prefix}&max-keys=1000{marker}", timeout=20, tries=2).decode()
                 except Exception as e:
                     failed.append(e)
                     continue
@@ -1901,13 +1930,28 @@ class EuropeOpera(Region):
         dbz[box] = sub
         return dbz
 
+    def read_image(self, url):
+        """The image file's (data, gain, offset, nodata, undetect) - from the other bucket when this one fails or
+        delivers a damaged file (server-v2.56)."""
+        urls = [url] + [b + url[len(a):] for a in self.BUCKETS if url.startswith(a + "/") for b in self.BUCKETS if b != a]
+        for i, u in enumerate(urls):
+            try:
+                with h5py.File(io.BytesIO(fetch(u)), "r") as f:
+                    d = f["dataset1/data1/data"][:]
+                    w = f["dataset1/data1/what"].attrs
+                    scale = [float(w[k]) for k in ("gain", "offset", "nodata", "undetect")]
+                    nodes = f["how"].attrs["nodes"] if "how" in f and "nodes" in f["how"].attrs else None
+                if d.shape != (self.NY * EU_KM, self.NX * EU_KM):
+                    raise ValueError(f"unexpected image size {d.shape}")
+                if nodes is not None:
+                    self.watch_nodes(url, nodes)
+                return [d] + scale
+            except Exception:
+                if i == len(urls) - 1:
+                    raise
+
     def load(self, url):
-        with h5py.File(io.BytesIO(fetch(url)), "r") as f:
-            d = f["dataset1/data1/data"][:]
-            w = f["dataset1/data1/what"].attrs
-            gain, offset, nodata, undetect = (float(w[k]) for k in ("gain", "offset", "nodata", "undetect"))
-            if "how" in f and "nodes" in f["how"].attrs:
-                self.watch_nodes(url, f["how"].attrs["nodes"])
+        d, gain, offset, nodata, undetect = self.read_image(url)
         nod = d == nodata
         dbz = d * gain + offset
         dbz[(d == undetect) | nod] = -32.0
