@@ -62,7 +62,19 @@ import check_national_gauges as cng
 WIN_H = float(os.environ.get("GAUGE_ADJUST_WIN_H", 12))
 LAG_H = 1.5            # the newest gauge values are ~1 h late (archive hourly, networks 10-90 min behind)
 PRIOR = 3.0            # mm per network: shrinks the factor to 1 when little rain was seen
-WET = 0.3              # mm/h: steps where neither the gauge nor the picture reach this do not count
+WET = 0.3              # mm/h: steps where neither the gauge nor the picture reach this do not count (MODE "any")
+# Which 10-minute steps the factor is learned from (server-v2.60, 10.12.2026). "any" (until then): gauge OR picture wet -
+# rain the radar does not see at all (shallow rain below far beams, snow) counted too and raised the factor, which was
+# then multiplied onto the echo that IS there: weak echo aloft became clear rain over dry gauges (Poland, Czechia,
+# Sweden, Scotland at the x3.0 limit on 10.12.). "both": only steps where gauge AND picture have >= BOTH_WET mm/h, so
+# the factor says how strong the rain is where the radar sees it. 13 days (28.11.-10.12., 1.42 M gauge hours, factors
+# learned on half of every network's gauges and scored on the other half, hourly sums): CSI 0.2 / 1 / 3 mm .473 /
+# .381 / .237 -> .474 / .386 / .241, amount x1.11 -> x1.05, false-alarm share .33 -> .31, hours with >= 0.5 mm on the
+# map over a dry gauge 5.0 -> 4.1 per 1000 (Scotland 15.5 -> 11.2, Sweden 6.0 -> 3.5, Poland 3.0 -> 2.6; Poland CSI
+# .304 / .158 -> .319 / .189). Costs: Sweden / Finland / Norway light snow x1.08 -> x0.83 / x0.89 / x0.76 (CSI 1 mm
+# -.02). A lower limit (x2) or leaving weak echo unscaled lost hits (CSI 0.2 mm -.02). GAUGE_ADJUST_MODE=any: as before.
+MODE = os.environ.get("GAUGE_ADJUST_MODE", "both")
+BOTH_WET = 0.1
 MIN_F, MAX_F = 0.8, 3.0   # 19.11.2026: min 0.5 -> 0.8 (held-out 17.-19.11.: ALL x0.99 -> x1.02, CSI 1/3 mm .49/.29 ->
                           # .50/.30, Austria 1 mm .28 -> .37 - a deep cut also removes real heavy rain)
 FIELD_KM = 40.0        # spread of the gauges' factors on the map
@@ -220,7 +232,7 @@ class GaugeAdjust:
                 if k is not None:
                     G[sel, k] = row[col]
         ok = np.isfinite(G) & np.isfinite(R) & (R >= 0)
-        wet = ok & ((G * 6 >= WET) | (R >= WET))
+        wet = ok & ((G * 6 >= BOTH_WET) & (R >= BOTH_WET) if MODE == "both" else (G * 6 >= WET) | (R >= WET))
         gs = np.where(wet, G, 0).sum(0)
         rs = np.where(wet, R / 6, 0).sum(0)
         seen = ok.any(0) & self.use

@@ -622,7 +622,11 @@ class Mosaic:
             e = {"ts": f["ts"], "fc": f["fc"], "mmh": round(float(rate.mean()), 3), "est": bool(faint.all())}
             k = self.kind(f["ts"], X, Y)
             if k is not None and (rate >= 0.1).any():  # most frequent type where it is wet
-                e["kind"] = ptype_names[int(np.bincount(k[rate >= 0.1].ravel(), minlength=6).argmax())]
+                name = ptype_names[int(np.bincount(k[rate >= 0.1].ravel(), minlength=6).argmax())]
+                # the Europe instances know the kind only inside DWD's radar area and "rain" is also "unknown" there:
+                # not sent, the app then goes by the place's temperature (server-v2.60)
+                if name != "rain" or self.de_only:
+                    e["kind"] = name
             out.append(e)
         return out
 

@@ -142,6 +142,8 @@ SIDIN_F = 0.4
 # (10.12. 12:50Z, 1.1 million pixels in both: correlation .997, sunny or not agree .987, also at 23-26 E and at a low
 # sun). Every slot takes the newest one at most EXT_MAX_MS old - normally 10 min - as clear-sky index for the pixels
 # SIDhr does not have; it also stands in for SIDhr itself in _ir_fallback. SUNNY_EXT=0: off (server-v2.58).
+SUNNY_SNOW = os.environ.get("SUNNY_SNOW", "1") != "0"
+SNOW_ELEV = 10.0
 EXT_RE = r"SIDin(\d{12})EAv4\.nc\.bz2"
 EXT_MAX_MS = 30 * 60_000
 EXT_BOX = (34.0, 66.0, -20.0, 34.0)  # lat min, lat max, lon min, lon max read from it
@@ -1464,6 +1466,21 @@ class SunnyDE:
                 for kk, f in ((k_dni, self.low_f), (k_dni_o, self.low_f_shadow)):
                     if kk is not None:
                         kk[gap] = np.clip(dni_x[gap] / clear_dni(e_x[gap], f), 0, K_MAX)
+        # SNOW (server-v2.60). DWD's radiation reads fresh snow as cloud: Slovakia 29.11.2026 grey all day under a blue
+        # sky (19 stations, hourly hit .00-.58), Serbia 02.12., Austria 03.12. (266 gauges, bias -.21..-.25), fading over
+        # 2-3 days. EUMETSAT's cloud mask - several channels, snow and cloud differ in them - was right there (clear at
+        # 47 of 47 clear Slovak reports). So by day (sun >= SNOW_ELEV), where the DNI says cloud and the mask is clear in
+        # 3 x 3 of its cells, the sky is clear. Cost on snow-free slots (08.-10.12., SYNOP): overcast shown sunny 2.4 ->
+        # 2.9 %, clear shown clear .810 -> .833. SUNNY_SNOW=0: off.
+        if SUNNY_SNOW and sid_data is not None:
+            m = self._clm_near(ts, CLM_GATE_MS)
+            if m is not None:
+                clear = cv2.dilate(np.where(np.isfinite(m), m, 1.0).astype(np.float32), np.ones((3, 3), np.uint8)) < 0.05
+                snow = clear & (e >= SNOW_ELEV) & (k_dni < 0.6)
+                if snow.any():
+                    k_dni[snow] = 1.0
+                    if k_dni_o is not None:
+                        k_dni_o[snow] = 1.0
         k_ir, low, fog_cap = None, None, None
         diag = {}  # clear shares of the inputs at a low sun (server-v2.38, see _slot_diag)
         clear = lambda a: round(float(np.nanmean(a[ins] >= 0.5)), 3) if a is not None and np.isfinite(a[ins]).any() else None

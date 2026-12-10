@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.59"
+VERSION = "server-v2.60"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -2063,10 +2063,51 @@ class EuropeOpera(Region):
                     raise ValueError(f"unexpected image size {d.shape}")
                 if nodes is not None:
                     self.watch_nodes(url, nodes)
+                self.nodes_now = (set(re.findall(r"[a-z]{5}", nodes.decode() if isinstance(nodes, bytes) else str(nodes)))
+                                  if nodes is not None else None)
                 return [d] + scale
             except Exception:
                 if i == len(urls) - 1:
                     raise
+
+    # RADAR GAPS (server-v2.60). A radar that is missing from the composite leaves no hole when others reach its area
+    # from far away - but their beams pass over shallow rain there, and the map said "dry": Hameldon Hill (NW England)
+    # out since 03.12.2026, Holehead (W Scotland) since 08.12.: 50-98 % of the gauge hours with rain around them were
+    # dry on the map for a week (audit 10.12.2026); the same at Porto, Shannon, Riga. Where a radar of OPERA's list
+    # (opera_radars.json) is not in the image, the cells within GAP_REACH_KM of it that are further than GAP_KM from
+    # every radar that IS in it count as no data: hatched, the place's values from the weather model.
+    GAP_KM, GAP_REACH_KM = 100.0, 150.0
+    RADAR_GAPS = os.environ.get("RADAR_GAPS", "1") != "0"
+    nodes_now = None
+    _gap = (None, None)
+
+    def radar_gaps(self):
+        """Mask (grid, True = no radar near enough) for the radars in the newest image read, or None."""
+        codes = self.nodes_now
+        if not self.RADAR_GAPS or not codes:
+            return None
+        key = frozenset(codes)
+        if self._gap[0] != key:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "opera_radars.json")) as f:
+                rows = json.load(f)
+            c, km = 2, self.KM_PER_PX
+            h, w = -(-self.NY // c), -(-self.NX // c)
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+            def nearest(rs):  # km to the nearest of the sites rs, per coarse cell
+                col, row = self.to_pixels(*mosaic.merc(np.array([r[2] for r in rs]), np.array([r[1] for r in rs])))
+                d = np.full((h, w), 1e9, np.float32)
+                for a, b in zip(np.asarray(col, np.float32), np.asarray(row, np.float32)):
+                    np.minimum(d, np.hypot((xx + 0.5) * c - a, (yy + 0.5) * c - b) * km, out=d)
+                return d
+            gone, have = [r for r in rows if r[0] not in codes], [r for r in rows if r[0] in codes]
+            mask = None
+            if gone and len(have) >= 50:  # (a file with a broken radar list changes nothing)
+                m = (nearest(gone) <= self.GAP_REACH_KM) & (nearest(have) > self.GAP_KM)
+                if m.any():
+                    mask = cv2.resize(m.astype(np.uint8), (w * c, h * c), interpolation=cv2.INTER_NEAREST)[:self.NY, :self.NX] > 0
+            self._gap = (key, mask)
+        return self._gap[1]
 
     def load(self, url):
         d, gain, offset, nodata, undetect = self.read_image(url)
@@ -2084,6 +2125,12 @@ class EuropeOpera(Region):
         else:
             rate[nod] = NODATA
         rate = self.despoke(url, rate)
+        try:
+            gap = self.radar_gaps()
+            if gap is not None:
+                rate[gap] = NODATA
+        except Exception as e:
+            log(f"radar gaps failed: {e}")
         # the own picture (EuropeNational.load) removes clutter and adjusts after its layers are laid on
         return rate if EU_NATIONAL else self.gauge_adjusted(url, self.declutter(url, rate))
 
@@ -3128,6 +3175,19 @@ def main_eu():
             log(f"clutter mask not started: {e}")
     eu.load_state()
     threading.Thread(target=update_loop, args=(eu,), daemon=True).start()
+    if EU_NATIONAL:
+        # server-v2.60: the kind of precipitation (snow, sleet, freezing rain) from DWD's radar classification in the own
+        # Europe picture too - the app's default view drew and worded all snow as rain since it replaced the Germany view
+        def kinds():
+            while True:
+                try:
+                    with eu.lock:
+                        times = list(eu.obs)
+                    PTYPE.update(times)
+                except Exception as e:
+                    log(f"ptype update failed: {e}")
+                time.sleep(60)
+        threading.Thread(target=kinds, daemon=True).start()
     if os.environ.get("EU_MODEL_BLEND", "1") != "0":  # only the verification shadow "cells" needs the weather model
         eu.model = ModelRain(eu)
         threading.Thread(target=model_loop, args=(eu.model,), daemon=True).start()
