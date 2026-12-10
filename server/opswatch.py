@@ -11,6 +11,7 @@ each instance from the shared verify_log (monitor.py writes one every 5 min) and
   - more than 3 server starts in 30 min (crash loop)
   - a country that lost most of its radars in the European composite for over an hour (server-v2.55; 09.12.2026: all
     14 Spanish radars stopped, half of Spain hatched for a day, and no message came)
+  - the weather model of the 24 h / 3-day / 7-day strips without a new run for hours (model_fresh.py; 01.-08.12.2026)
 A problem that is still there at the next check (so not the 1-2 minutes after a deploy) is sent as a push message to
 the operator devices: the push subscriptions of the accounts listed in DATA_DIR/operators.txt (user ids, one per
 line; without the file: account 1, the first one created). Sent again every 6 h while it lasts, and once more when it
@@ -25,6 +26,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import model_fresh
 import monitor
 
 EVERY_S = 300
@@ -94,6 +96,10 @@ def problems(now=None, editions=("de", "eu", "eun", "na")):
         for src, age in (r.get("src") or {}).items():
             if ed == "eun" and src == "opera":  # the same OPERA as api-eu: reported once
                 continue
+            if src in model_fresh.MAX_MIN:  # the weather model's strips (10.12.2026): hours, not minutes
+                if age is not None and age > model_fresh.MAX_MIN[src]:
+                    out[f"{ed}:src:{src}"] = f"{model_fresh.NAME[src]} seit {int(age // 60)} Std. ohne neue Vorhersage"
+                continue
             limit = SOURCE_MAX_MIN.get(src.split(":")[0], SOURCE_MAX_MIN["default"])  # "warn:nws" -> "warn"
             if age is None or age > limit:
                 out[f"{ed}:src:{src}"] = f"{name}: Quelle {src} seit {int(age)} Min. ohne neue Daten" if age is not None                     else f"{name}: Quelle {src} hat keine Daten"
@@ -144,7 +150,7 @@ class OpsWatch:
         hour = datetime.fromtimestamp(now, ZoneInfo("Europe/Berlin")).hour
         if 7 <= hour < 23:
             due = [k for k in cur if k in self.seen
-                   and now - self.sent.get(k, 0) > (RADARS_AGAIN_S if ":radars:" in k else AGAIN_S)]
+                   and now - self.sent.get(k, 0) > (RADARS_AGAIN_S if ":radars:" in k or ":model:" in k else AGAIN_S)]
             if due:
                 self.push("rainy: Störung", " · ".join(cur[k] for k in due))
                 for k in due:

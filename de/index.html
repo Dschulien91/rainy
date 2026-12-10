@@ -565,13 +565,13 @@
 <script src="vendor/leaflet.js"></script>
 <script src="vendor/maplibre-gl.js"></script>
 <script src="vendor/leaflet-maplibre-gl.js"></script>
-<script src="lang/de.js?v=1.68"></script>
-<script src="lang/en.js?v=1.68"></script>
+<script src="lang/de.js?v=1.69"></script>
+<script src="lang/en.js?v=1.69"></script>
 <script>
 "use strict";
 // v1.52: a radar that is out is hatched like every other area without radar (user 24.11.2026; the variants of
 // v1.51 are gone - the server keeps /api/radar/mask?kind=outage)
-const VERSION = "v1.68";
+const VERSION = "v1.69";
 // ---------- Language ----------
 // Texts live in lang/<code>.js (window.I18N[code]); German is the reference and the fallback for missing keys.
 // Adding a language: new file lang/<code>.js + its <script> tag above + its code in SUPPORTED.
@@ -2139,7 +2139,9 @@ async function loadRadarPoint(loc, req = locRequest) {
   // DWD (via Bright Sky) only for places in Germany: Bright Sky answers "0 mm" far beyond the reach of the German
   // radars (e.g. Wroclaw, Amsterdam), which would show rain as dry. Elsewhere our server's OPERA radar is used.
   // Without our server, DWD remains the only European source, so then the rough Germany box decides.
-  if (API_BASE && cc !== "CA" && !(loc.lon < -50 && !inBox(US_BOX, loc.lat, loc.lon))) {
+  // (v1.69: always in our own areas - the old test left out everything in America outside the US box, so Canada north of
+  // 49.4 N - Calgary, Winnipeg, Edmonton - and Halifax got no radar at all: a blank map and "dry" in the rain)
+  if (API_BASE && (DE_ONLY || (cc !== "CA" && !(loc.lon < -50 && !inBox(US_BOX, loc.lat, loc.lon))))) {
     // our server: the same seamless mosaic the map shows (DWD in Germany, OPERA, NOAA, satellite estimate)
     try {
       // (v1.25: no longer waits for /api/health - the radar does not depend on it)
@@ -3439,12 +3441,18 @@ function summary() {
     const group = (f) => (!f.ptype || f.ptype === "rain" ? "rain" : f.ptype === "snow" || f.ptype === "freezing" ? f.ptype : "other");
     // the wet stretch from i to end (-1: to the end of the 2 h): its kind's lines, "Heavy" when rain pours in it
     const say = (i, end, form, time) => {
-      const g = group(fr[i]), heavy = g === "rain" && fr.slice(i, end < 0 ? undefined : end).some((x) => x.value >= HEAVY);
+      // v1.69: "pouring" only when it does now (the next 15 min) or in a quarter of the stretch - one 5-minute step of
+      // 5 mm/h in two hours of drizzle was enough before
+      const span = fr.slice(i, end < 0 ? undefined : end), pours = span.filter((x) => x.value >= HEAVY).length;
+      const g = group(fr[i]), heavy = g === "rain" && (pours * 4 >= span.length || span.slice(0, 4).some((x) => x.value >= HEAVY));
       return quip(`quip.${g}.${form}${heavy ? "Heavy" : ""}`, { kind: word(fr[i]), time });
     };
     if (wet(fr[0])) {
-      const end = fr.findIndex((f) => !wet(f));
-      return end >= 0 ? say(0, end, "until", fmtTime(fr[end].ts)) : say(0, -1, "lasts");
+      // v1.69: "wet until 16:10, then fine" only when it stays dry after that: the end is after the LAST wet step of the
+      // two hours. The first dry 5-minute step counted before, while the bars below showed rain again (audit
+      // 10.12.2026: all 8 such headlines of 40 places were wrong)
+      const end = fr.findLastIndex(wet) + 1;
+      return end < fr.length ? say(0, end, "until", fmtTime(fr[end].ts)) : say(0, -1, "lasts");
     }
     const next = fr.findIndex(wet);
     return next < 0 ? quip("quip.dry") : say(next, fr.findIndex((f, i) => i > next && !wet(f)), "from", fmtTime(fr[next].ts));

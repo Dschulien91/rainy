@@ -34,6 +34,8 @@ import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
+import model_fresh
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.environ.get("VERIFY_LOG_DIR", os.path.join(HERE, "verify_log"))
 REPORT_HOUR_UTC = 5
@@ -197,7 +199,7 @@ def sources(hs):
     """Per source (health rows "src", server-v1.70): minutes it was missing that day and the longest outage."""
     out, names = [], sorted({k for r in hs for k in (r.get("src") or {})})
     for name in names:
-        limit = SOURCE_LIMIT.get(name, SOURCE_DEFAULT)
+        limit = SOURCE_LIMIT.get(name) or model_fresh.MAX_MIN.get(name, SOURCE_DEFAULT)
         late = run = longest = 0
         seen = False
         for r in hs:  # rows every 5 minutes, in time order

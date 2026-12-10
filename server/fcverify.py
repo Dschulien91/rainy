@@ -339,6 +339,12 @@ class RegionVerify:
         r = self.region
         with r.lock:
             ref, obs = r.ref, dict(r.obs)
+            # what counts as the truth (server-v2.59): images of finished runs only - a new one enters r.obs up to a
+            # minute before Germany's picture is laid over it, and was scored and kept in obs_eu as it was: 45 % of the
+            # own Europe picture's wet images showed the raw composite over Germany (x0.73-2.2). No forecast standing
+            # in for a missing image (filled), no picture without OPERA (partial) either.
+            real = {t: g for t, g in obs.items() if ref and t <= ref and t not in r.filled
+                    and t not in getattr(r, "partial", ())}
             bridged = dict(getattr(r, "bridged", None) or {})  # dropped-out radar areas filled with a forecast
             fc, raw = dict(r.fc), dict(getattr(r, "fc_cells", None) or {})
             pure = dict(getattr(r, "fc_pure", None) or {})
@@ -380,14 +386,14 @@ class RegionVerify:
         for key in self.pending:
             variant, rr, lead = key
             valid = rr + lead * 60_000
-            if valid not in obs:
+            if valid not in real:
                 if ref - rr > KEEP_MS:
                     self.pending.drop(key)
                 continue
             z = self.pending.get(key)
             self.pending.drop(key)
             if valid not in truth:
-                a, cov = self._grid(obs[valid])
+                a, cov = self._grid(real[valid])
                 if valid in bridged:  # a forecast is no truth (server-v1.92)
                     b = (bridged[valid] > 0).astype(np.float32)
                     cov = cov & ~(_down(b, (cov.shape[1], cov.shape[0])) > 0)
@@ -409,7 +415,7 @@ class RegionVerify:
                     row[f"fc{th}"] = list(_counts(g >= th, o, mask))
                     row[f"st{th}"] = list(_counts(g >= th, o, mask, tol=False))
                 lines.append(row)
-        self._save_obs(obs)
+        self._save_obs(real)
         if lines:
             os.makedirs(LOG_DIR, exist_ok=True)
             day = datetime.fromtimestamp(lines[0]["valid"] / 1000, timezone.utc).strftime("%Y%m%d")

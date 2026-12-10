@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.58"
+VERSION = "server-v2.59"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -1203,7 +1203,7 @@ class Region:
     # BRIDGE_STEPS steps in a row; a longer outage is hatched as before. Bridged pixels stay out of the verification's
     # truth (fcverify: self.bridged).
     BRIDGE_GAPS = False
-    BRIDGE_STEPS = 3
+    BRIDGE_STEPS = 6  # 3 until server-v2.58; most drop-outs last 15-30 min (audit 10.12.2026: about one hatched spot a day that came and went)
     # OUTAGE MAP (server-v1.92): when every area was last covered (coarse, OUT_DOWN x the grid), for the app's
     # marking of areas whose radar is out right now (/api/radar/mask?kind=outage) - unlike areas no radar ever reaches
     OUT_DOWN = 4
@@ -1281,7 +1281,11 @@ class Region:
 
     def grid(self, ts):
         with self.lock:
-            return self.obs.get(ts) if ts in self.obs else self.fc.get(ts)
+            # an image newer than the run is not finished yet (EuropeNational: Germany's picture is laid in at the end
+            # of the run, ~1 min later) - the map's step after "now" showed it for that minute (server-v2.59)
+            if ts in self.obs and (self.ref is None or ts <= self.ref or ts not in self.fc):
+                return self.obs[ts]
+            return self.fc.get(ts)
 
     def update(self):
         now = int(time.time() * 1000)
@@ -1787,7 +1791,10 @@ class EuropeOpera(Region):
         try:
             stamp = url.split("OPERA@")[1].split("@")[0]
             ts = int(datetime.strptime(stamp, "%Y%m%dT%H%M").replace(tzinfo=timezone.utc).timestamp() * 1000)
+            raw = rate
             rate, lines = self.spokes.clean(ts, rate)
+            if lines:  # a narrow rain band that happens to point at a radar is no spoke (_real_bands)
+                rate = self._real_bands(ts, raw, rate)
             self.spoke_last = (ts, lines)
             for length, code, (c, r) in lines:
                 if time.time() - self.spoke_log.get(code, 0) > 3600:
@@ -1798,6 +1805,19 @@ class EuropeOpera(Region):
             log(f"spoke filter failed: {e}")
         return rate
 
+    def _real_bands(self, ts, raw, rate):
+        """The spoke filter's cuts undone where OPERA's ground rain rate (RATE) has rain within RATE_NEAR_KM of more than
+        half of the piece: shower bands pointing at one of the ~170 radars by chance were cut out of single images and
+        blinked (audit 10.12.2026: 6-14 pieces per image on rainy days, up to 980 km2, half of them real rain)."""
+        got = self.rate_weight(ts)
+        cut = (raw >= 0.05) & (rate < raw * 0.9)
+        if got is None or not cut.any():
+            return rate
+        n, lab = cv2.connectedComponents(cv2.dilate(cut.astype(np.uint8), np.ones((5, 5), np.uint8)))
+        real = np.bincount(lab[cut], weights=got[2][cut], minlength=n) > 0.5 * np.bincount(lab[cut], minlength=n)
+        real[0] = False
+        return np.where(cut & real[lab], raw, rate).astype(np.float32)
+
     def pixel_lonlat(self, col, row):
         return self.to_ll.transform((np.asarray(col) + 0.5) * self.CELL, -(np.asarray(row) + 0.5) * self.CELL)
 
@@ -1806,7 +1826,7 @@ class EuropeOpera(Region):
         # From LIST_H hours ago on (S3 "marker"): a whole day is 960 file names (10.12.2026), a listing holds at most
         # 1000 sorted by time - one more product in the bucket and the newest images would be cut off every evening.
         start = now - timedelta(hours=self.LIST_H)
-        out = {}
+        out, rates = {}, {}
         failed = []
         for bucket in self.BUCKETS:
             for day in sorted({start.date(), now.date()}):
@@ -1817,13 +1837,14 @@ class EuropeOpera(Region):
                 except Exception as e:
                     failed.append(e)
                     continue
-                for key in re.findall(r"<Key>([^<]+@DBZH\.h5)</Key>", xml):
+                for key, what in re.findall(r"<Key>([^<]+@(DBZH|RATE)\.h5)</Key>", xml):
                     stamp = key.split("OPERA@")[1].split("@")[0]
                     t = int(datetime.strptime(stamp, "%Y%m%dT%H%M").replace(tzinfo=timezone.utc).timestamp() * 1000)
-                    out.setdefault(t, f"{bucket}/{key}")
+                    (out if what == "DBZH" else rates).setdefault(t, f"{bucket}/{key}")
         if not out and failed:
             raise failed[0]
         newest = max(out, default=0)
+        self.rate_urls = rates
         self.opera_newest = newest or None
         if time.time() * 1000 - newest > 25 * 60_000 and time.time() - self.warned > 1800:  # normally 5-10 min old
             self.warned = time.time()
@@ -1833,6 +1854,97 @@ class EuropeOpera(Region):
 
     warned = 0.0
     opera_newest = None  # the newest OPERA image listed (ms), for the source watch (monitor_status)
+
+    # PHANTOM RAIN (server-v2.59, 10.12.2026). The composite we draw (OPERA CIRRUS "DBZH") is the MAXIMUM echo of all
+    # heights: rain that evaporates before the ground, bright band, fixed echoes of mountains and wind farms are all
+    # rain there. OPERA's second product RATE (NIMBUS, a quality-weighted rain rate at the ground, every 15 min, ~12 min
+    # after its time, same projection, 2 km) does not have most of it. Its image is 15-30 min old when it is needed, so
+    # it cannot be the picture - but where it has no rain within RATE_FADE km, ours is faded out. At the gauges of the
+    # countries without a layer of their own (261 images 09./10.12., 177k wet pairs, 35 % of them dry at the gauge): no
+    # RATE rain within 15 km for 20 % of the false and 1.1 % of the true ones, within 20 km 14 % / 0.4 %, within 25 km
+    # 11 % / 0.3 % (England 35 / 25 / 20 % of the false, Denmark 30 / 22 / 18, Belgium 35 / 23 / 17, Austria 17 / 13 /
+    # 11, Poland 8 / 4 / 3; Hungary, where RATE is weak, 16 / 9 / 7 % for 3.2 / 1.3 / 0.8 % of the true).
+    # New showers: echo >= RATE_KEEP mm/h stays unless it was there RATE_OLD_MIN minutes ago already (a fixed echo).
+    # RATE_FILTER=0 switches it off.
+    RATE_FADE = (15.0, 27.0)     # km: nearer rain in RATE = unchanged, further than the second = removed
+    RATE_MAX_MIN = 32            # an older RATE image is not used
+    RATE_KEEP, RATE_OLD_MIN = 2.0, 30
+    RATE_FILTER = os.environ.get("RATE_FILTER", "1") != "0"
+    rate_urls = {}               # time (ms) -> url of the RATE images listed
+    rate_img = None              # (time, weight grid uint8 0..250, True where it has rain within RATE_NEAR_KM) of the newest one read
+    RATE_NEAR_KM = 10.0
+    rate_before = None           # the weight grid before it, and the images it was used for: a new RATE image comes in
+    rate_used = ()               # over three images (a third each) - at once, its edges jumped every 15 min
+    rate_failed = (0, 0)         # (time, tries) of the last one that could not be read
+    raw_wet = {}                 # time -> packed mask of the unfiltered echo >= 0.5 mm/h (for RATE_OLD_MIN)
+
+    def read_rate(self, t):
+        """OPERA's RATE image of time t: (rain rate mm/h with 0 = dry, True where it has data)."""
+        with h5py.File(io.BytesIO(fetch(self.rate_urls[t], timeout=30, tries=2)), "r") as f:
+            d = f["dataset1/data1/data"][:]
+            nodata = float(f["dataset1/data1/what"].attrs["nodata"])
+        if d.shape != (self.NY, self.NX):
+            raise ValueError(f"unexpected image size {d.shape}")
+        rate = np.where(d > 0, d, 0).astype(np.float32)
+        if not (rate >= 0.05).any():  # an empty image is a fault, not a dry continent
+            raise ValueError("no rain anywhere")
+        return rate, d != nodata
+
+    def rate_weight(self, ts):
+        """(time, 0..1 weight grid, near mask) of RATE for an image of time ts, or None: 1 = leave the echo, 0 = no
+        rain there."""
+        t = max((x for x in self.rate_urls if 0 <= ts - x <= self.RATE_MAX_MIN * 60_000), default=None)
+        if t is None:
+            return None
+        if self.rate_img is None or self.rate_img[0] != t:
+            if self.rate_failed[0] == t and self.rate_failed[1] >= 3:
+                return None
+            try:
+                r, has = self.read_rate(t)
+                k = max(1, int(round(10.0 / self.KM_PER_PX)))   # 10 km inside its coverage only
+                cov = cv2.erode(has.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0
+                dist = cv2.distanceTransform((r < 0.05).astype(np.uint8), cv2.DIST_L2, 5) * self.KM_PER_PX
+                lo, hi = self.RATE_FADE
+                wgt = np.where(cov, np.clip((hi - dist) / (hi - lo), 0.0, 1.0), 1.0)
+                self.rate_before, self.rate_used = self.rate_img[1] if self.rate_img else None, ()
+                self.rate_img = (t, np.round(wgt * 250).astype(np.uint8), (dist <= self.RATE_NEAR_KM) | ~cov)
+            except Exception as e:
+                self.rate_failed = (t, self.rate_failed[1] + 1 if self.rate_failed[0] == t else 1)
+                if self.rate_failed[1] == 1:
+                    log(f"opera RATE {datetime.fromtimestamp(t / 1000, timezone.utc):%H:%MZ} not read: {e}")
+                return None
+        return self.rate_img
+
+    def rate_filtered(self, ts, rate):
+        """The OPERA picture without the rain that OPERA's ground rain rate does not have (see PHANTOM RAIN)."""
+        if not self.RATE_FILTER:
+            return rate
+        strong = rate >= 0.5
+        self.raw_wet = {t: m for t, m in self.raw_wet.items() if ts - t < 2 * 3600_000}
+        self.raw_wet[ts] = np.packbits(strong)
+        got = self.rate_weight(ts)
+        if got is None:
+            return rate
+        w = got[1].astype(np.float32) / 250.0
+        if ts not in self.rate_used:
+            self.rate_used += (ts,)
+        n = self.rate_used.index(ts) + 1
+        if self.rate_before is not None and n < 3:
+            w = n / 3.0 * w + (1 - n / 3.0) * (self.rate_before.astype(np.float32) / 250.0)
+        new = (rate >= self.RATE_KEEP) & (w < 1)
+        if new.any():
+            old_t = min((t for t in self.raw_wet if t != ts), key=lambda t: abs(ts - self.RATE_OLD_MIN * 60_000 - t), default=None)
+            if old_t is not None and abs(ts - self.RATE_OLD_MIN * 60_000 - old_t) <= 10 * 60_000:
+                old = np.unpackbits(self.raw_wet[old_t])[:rate.size].reshape(rate.shape)
+                k = max(1, int(round(8.0 / self.KM_PER_PX)))
+                new &= cv2.dilate(old, np.ones((2 * k + 1, 2 * k + 1), np.uint8)) == 0
+            if new.any():  # a new strong cell keeps its surroundings too (its light rim)
+                k = max(1, int(round(6.0 / self.KM_PER_PX)))
+                w = np.where(cv2.dilate(new.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0, 1.0, w)
+        out = np.where(rate > 0, rate * w, rate).astype(np.float32)
+        out[(out > 0) & (out < 0.05)] = 0
+        self.rate_cut = round(1.0 - float((out >= 0.1).sum()) / max(1.0, float((rate >= 0.1).sum())), 3)
+        return out
     BUCKET = BUCKETS[0]  # for check_opera_gauges.py
 
     # Radar watch (server-v1.91): which national radars made each image (the file's how/nodes). User 23.11.2026: "over
@@ -2090,6 +2202,16 @@ class EuropeNational(EuropeOpera):
         ts, url = src
         if url is None:  # OPERA late: the national layers alone, no data elsewhere
             rate = np.full((self.NY, self.NX), NODATA, np.float32)
+            # server-v2.59: OPERA's other product RATE (NIMBUS, another producer: every 15 min, 12 min after its time)
+            # kept coming when the composite stopped (30.11. 10:30-13:30Z, 08.12. 21:00-22:45Z) - the picture of that
+            # step; the 5-minute steps between are bridged with the forecast (BRIDGE_STEPS). Before, all of Europe but
+            # Germany, Italy and Switzerland lost its rain and its forecast for up to 2.5 hours.
+            if ts in self.rate_urls:
+                try:
+                    r, has = self.read_rate(ts)
+                    rate[has] = r[has]
+                except Exception as e:
+                    log(f"opera RATE as the picture failed: {e}")
             self.used[ts] = national.compose(rate, self.layers, ts)
             self.partial.add(ts)
             for t in [t for t in self.partial if t < ts - 3 * HISTORY_MS]:
@@ -2104,6 +2226,10 @@ class EuropeNational(EuropeOpera):
                 opera = cng.at_gauges(rate, self.gauge_px)
         except Exception as e:
             log(f"natobs failed: {e}")
+        try:
+            rate = self.rate_filtered(ts, rate)  # rain that does not reach the ground out, before the national layers
+        except Exception as e:
+            log(f"RATE filter failed: {e}")
         self.used[ts] = national.compose(rate, self.layers, ts)
         rate = self.declutter(ts, rate)  # before natobs: the gauges see the picture as shown
         if opera is not None:
@@ -2793,6 +2919,7 @@ WARNINGS = None  # official warnings (official_warnings.py): DWD in the de insta
 # its old areas on the map with nothing watching it (audit 20.11.2026: 3 failed lightning fetches on 19.11. unnoticed).
 FEED_OK = {}
 STARTED_MS = time.time() * 1000
+MODEL_FRESH = None  # model_fresh.ModelFresh (Germany instance): is the weather model behind the strips still updated?
 
 
 def watch_feed(obj, method, name):
@@ -2872,6 +2999,7 @@ def source_ages(now):
     try:  # never lose the health row over this
         if EDITION == "de":
             out["dwd"] = DE.ref
+            out.update(MODEL_FRESH.changed() if MODEL_FRESH else {})  # "model:<area>": the last new run at fixed places
         else:
             eu = REGIONS["eu"]
             out["mrms" if NA else "opera"] = getattr(eu, "src_newest", None) if NA else eu.opera_newest
@@ -3073,6 +3201,8 @@ elif __name__ == "__main__":
         import opswatch
         threading.Thread(target=opswatch.OpsWatch(ALERTS, DATA_DIR, log).loop, daemon=True).start()
         threading.Thread(target=om_probe_loop, daemon=True).start()  # is the weather model answering? (server-v1.86)
+        import model_fresh  # ... and is the answer new? (30.11.-08.12.2026: days-old strips, every request answered)
+        MODEL_FRESH = model_fresh.ModelFresh(fetch, log, OPENMETEO_URL, os.path.join(monitor.LOG_DIR, "models", "fresh.json")).start()
     threading.Thread(target=mosaic.de_loop, args=(DE, log, PTYPE), daemon=True).start()
     threading.Thread(target=DE.drizzle.loop, daemon=True).start()
     threading.Thread(target=GRID_VERIFY.loop, daemon=True).start()

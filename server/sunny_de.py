@@ -220,7 +220,8 @@ NIGHT_TRUTH_ELEV = 10.0
 NIGHT_MAX_MS = 120 * 60_000
 NIGHT_BOXES = {"po": (44.3, 46.0, 7.3, 12.8), "de": (47.3, 55.0, 6.0, 15.0), "fr": (43.0, 50.0, -2.0, 7.0),
                "ib": (36.5, 43.5, -9.0, 3.0), "pl": (49.5, 54.5, 15.0, 24.0), "uk": (50.0, 58.5, -8.0, 2.0),
-               "alps": (45.8, 47.8, 6.0, 15.0)}  # lat min, lat max, lon min, lon max
+               "alps": (45.8, 47.8, 6.0, 15.0), "balt": (53.0, 59.5, 20.5, 32.0), "east": (43.5, 53.0, 25.5, 32.0),
+               "nord": (59.5, 66.8, 4.0, 32.0)}  # lat min, lat max, lon min, lon max
 # The night map against the airports (server-v2.36): the sunrise / sunset check above uses the sun as truth, so it sees
 # the night map only at its ends. METAR_NIGHT: every slot with the sun below SUN_ELEV at the station, the map shown
 # against each METAR (metar_sky: low cloud or fog / clear) taken within 5 min of the slot's scan, for the slot
@@ -508,7 +509,11 @@ KEEP_RUNS = 3  # runs (10 min apart) whose map frames stay available for tile ke
 # mask has no data (67 N: 40 %, 68 N: 0) - that would need polar-orbiting satellites.
 _ex, _ey = merc(np.array([-25.0, 32.0]), np.array([35.6, 66.8]))
 EUROPE = {"bbox": (float(_ex[0]), float(_ey[0]), float(_ex[1]), float(_ey[1])), "cell": 4000.0,
-          "model": {"lats": (36.0, 59.5), "lons": (-12.0, 25.5), "deg": 0.25, "models": "icon_eu",
+          # The model on the whole map (server-v2.59). Until then its box was 36-59.5 N, 12 W-25.5 E, and the fog cap
+          # ended on its edges: at night and in the morning stratus was cut off dead straight at 25.5 E (Baltic states to
+          # Romania), 59.5 N (Scandinavia) and 12 W. Nights 08.-10.12.2026, hourly SYNOP cover outside the old box:
+          # overcast shown cloudy .84 -> .96 (n 3086), clear shown clear .70 -> .65 (n 1239).
+          "model": {"lats": (35.5, 67.0), "lons": (-25.0, 32.0), "deg": 0.25, "models": "icon_eu",
                     "low_models": "icon_seamless"}, "prefix": "eu", "clm": True}  # low cloud: see CLM_GATE (v2.37)
 CLM_WMS = "https://view.eumetsat.int/geoserver/wms"   # EUMETView, public (no account), PNG maps of MSG products
 CLM_CAPS = "https://view.eumetsat.int/geoserver/msg_fes/clm/ows?service=WMS&version=1.3.0&request=GetCapabilities"
@@ -1459,7 +1464,7 @@ class SunnyDE:
                 for kk, f in ((k_dni, self.low_f), (k_dni_o, self.low_f_shadow)):
                     if kk is not None:
                         kk[gap] = np.clip(dni_x[gap] / clear_dni(e_x[gap], f), 0, K_MAX)
-        k_ir, low = None, None
+        k_ir, low, fog_cap = None, None, None
         diag = {}  # clear shares of the inputs at a low sun (server-v2.38, see _slot_diag)
         clear = lambda a: round(float(np.nanmean(a[ins] >= 0.5)), 3) if a is not None and np.isfinite(a[ins]).any() else None
         ins = self.inside() > 0.5
@@ -1489,6 +1494,10 @@ class SunnyDE:
                 if nodni.any():
                     k_ir = np.where(nodni, np.minimum(k_ir, 1.0 - 0.92 * clm), k_ir).astype(np.float32)
                     diag["nodni"] = clear(k_ir)
+                if self.area is not None:  # over the Atlantic the IR fades (13-19 W) into the mask that fills in beyond
+                    # the CTH file's west edge (19.7 W): no straight edge there (server-v2.59)
+                    west = np.clip((-13.0 - self.grid.lon) / 6.0, 0.0, 1.0)
+                    k_ir = np.where(np.isfinite(k_ir), np.fmin(k_ir, 1.0 - 0.92 * west * clm), np.nan).astype(np.float32)
             low = self.model.field(ts, "low") if self.model and LOWCC_W > 0 else None
             diag["model"] = clear(None if low is None else 1.0 - low)
             if low is not None:  # fog / low stratus the IR cannot tell from the ground
@@ -1497,8 +1506,17 @@ class SunnyDE:
                 # evening blend (sun 3-8 deg). Below SUN_ELEV at dusk it caps too (v2.37, see CLM_GATE: airports
                 # dusk +.007, the live sunset rows of 03.12. far too sunny without it)
                 fog_time = (e < SUN_ELEV) | (self.elev(ts + 1_800_000) > e) | (sid_data is None)  # IR alone
-                cap = np.clip(1.0 - LOWCC_W * np.nan_to_num(low), 0.0, 1.0)  # no cap outside the model's box
-                k_ir = np.where(fog_time, np.minimum(k_ir, cap), k_ir).astype(np.float32)
+                fog_w = fog_time.astype(np.float32)
+                if self.area is not None:
+                    # where the noon sun stays below DAY_ELEV (December: north of ~59 N) the IR counts all day: the cap
+                    # too (faded out up to DAY_ELEV + 2), or it would end at noon along a straight meridian moving west
+                    # over Scandinavia. With a high sun and no DNI the IR is all there is: no cap (nodni does it)
+                    decl = -23.44 * math.cos(2 * math.pi * (ts / 86_400_000 + 10) / 365.2425)
+                    noon = 90.0 - np.abs(self.grid.lat - decl)
+                    fog_w = np.maximum(fog_w, np.clip((DAY_ELEV + 2.0 - noon) / 2.0, 0.0, 1.0))
+                    fog_w[(e >= DAY_ELEV) & ~np.isfinite(k_dni)] = 0.0
+                fog_cap = np.clip(1.0 - LOWCC_W * fog_w * np.nan_to_num(low), 0.0, 1.0)  # no cap outside the model's box
+                k_ir = np.minimum(k_ir, fog_cap).astype(np.float32)
                 diag["capped"] = clear(k_ir)
         k_ir_o = k_ir  # the low-sun shadow keeps the IR k as it was
         if k_ir is not None and IR_F != 1.0:
@@ -1523,11 +1541,14 @@ class SunnyDE:
         if (self.area or {}).get("clm") and not np.isfinite(k).all():  # beyond DWD's area: EUMETSAT's cloud mask
             got = self._clm_near(ts, 60 * 60_000)
             if got is not None:
-                k = np.where(np.isfinite(k), k, 1.0 - 0.92 * got).astype(np.float32)
+                fill = 1.0 - 0.92 * got
+                if fog_cap is not None:  # at night the mask misses stratus too: capped as the IR is (server-v2.59)
+                    fill = np.where(e < SUN_ELEV, np.minimum(fill, fog_cap), fill)
+                k = np.where(np.isfinite(k), k, fill).astype(np.float32)
                 if k_fog is not None:
-                    k_fog = np.where(np.isfinite(k_fog), k_fog, 1.0 - 0.92 * got).astype(np.float32)
+                    k_fog = np.where(np.isfinite(k_fog), k_fog, fill).astype(np.float32)
                 if k_o is not None:
-                    k_o = np.where(np.isfinite(k_o), k_o, 1.0 - 0.92 * got).astype(np.float32)
+                    k_o = np.where(np.isfinite(k_o), k_o, fill).astype(np.float32)
         self._k_fog = (ts, k_fog) if k_fog is not None else None  # for the shadow "metfog" (add_slot -> forecast)
         self._k_low = (ts, k_o) if k_o is not None else None      # for the low-sun shadow
         share = share_from_k(k, e, self.low_f)
@@ -2344,8 +2365,17 @@ class SunnyDE:
                 s = g[row - 1:row + 2, col - 1:col + 2].astype(np.float32)
                 if not c.size:
                     continue
-                out.append({"ts": f["ts"], "fc": f["fc"], "cloud": round(float(c.mean()) / 254, 3),
-                            "sun": round(float(np.nanmean(s)), 3) if np.isfinite(s).any() else 0.0})
+                cloud, sun = float(c.mean()) / 254, float(np.nanmean(s)) if np.isfinite(s).any() else 0.0
+                # At a low sun the beam is below the 120 W/m2 of "sunshine" whatever the sky: the app said "no sun" over
+                # an hour before sunset - in Scandinavia most of the winter day - next to a clear map. There the place
+                # gets the share the map shows (server-v2.59; the map's value is made for that, see _display). The
+                # forecast and its scores keep the real share.
+                e = float(sun_elevation(f["ts"] - self.shift_ms, lat, lon))
+                if e < LOW_E0:
+                    shown = min(1.0, max(0.0, 1.0 - (cloud - 0.05) / 0.8))
+                    w = min(1.0, max(0.0, (LOW_E0 - e) / 2.0))
+                    sun = w * shown + (1 - w) * sun
+                out.append({"ts": f["ts"], "fc": f["fc"], "cloud": round(cloud, 3), "sun": round(sun, 3)})
         return out
 
     # ---------- development ----------
