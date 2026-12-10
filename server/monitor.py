@@ -9,7 +9,10 @@ Three records, all in verify_log, summed up by score_jumps.py and daily_report.p
   timeline_<day>.jsonl  one row per run and product: how much the map changes from each step of the timeline to the
                         next (measured frames, the step at "now", every forecast step). A step that changes far more
                         than its neighbours is a jump a user sees when moving the timeline.
-                          rain: "area" = wet cells (>= 0.1 mm/h, ~3 km), "chg" = share of the wet area that differs
+                          rain: "area" = wet cells (>= 0.1 mm/h, ~3 km), "chg" = share of the wet area that differs;
+                                since server-v2.54 also "big" = cells of the largest connected area >= HEAVY mm/h and
+                                "max" = the highest rate on the map (10.12.2026: fake heavy cores in the second hour and
+                                OPERA's 95 dBZ echo, 15 000 mm/h, were on the map for days and in no number)
                           sun:  "area" = sunny share of the map (displayed value >= 0.5), "chg" = mean |change| of the
                                 displayed value (0 = overcast .. 1 = clear)
   starts_<day>.jsonl    one row per server start (edition, version): a crash loop shows as dozens of starts
@@ -54,6 +57,7 @@ def note(msg):
 BLOCK = 12  # sun: cells per side of the blocks for the regional change ("blk", server-v2.42)
 
 
+HEAVY = 2.5  # rain: mm/h of the "big" areas (server-v2.54)
 SPIKE = 0.3  # sun: a frame whose block changes this much from both neighbours ("spk")
 
 
@@ -67,6 +71,15 @@ def _block_max(d, ok, b=BLOCK):
     m = np.where(n >= b * b / 2, s / np.maximum(n, 1), 0.0)
     r, c = np.unravel_index(int(np.argmax(m)), m.shape)
     return float(m[r, c]), (int(r), int(c))
+
+
+def _largest(wet):
+    """Cells of the largest connected area."""
+    if not wet.any():
+        return 0
+    import cv2
+    _, _, stats, _ = cv2.connectedComponentsWithStats(wet.astype(np.uint8), connectivity=8)
+    return int(stats[1:, cv2.CC_STAT_AREA].max())
 
 
 def _block_mean(d, ok, at, b=BLOCK):
@@ -85,6 +98,7 @@ def timeline(kind, product, ref, offsets, frames, mask, n_obs, log_dir=None, lat
     local). Returns the row."""
     area, chg, prev = [], [None], None
     blk, blk_at, spk, before, pend = [None], [None], [], None, None
+    big, top = [], []
     for g in frames:
         if kind == "rain":
             cur = (g >= 0.1) & mask
@@ -93,6 +107,9 @@ def timeline(kind, product, ref, offsets, frames, mask, n_obs, log_dir=None, lat
                 chg.append(round(float((cur ^ prev[0]).sum()) / max(a, prev[1], 1), 4))
             prev = (cur, a)
             area.append(a)
+            v = np.where(mask & np.isfinite(g), g, 0)
+            big.append(_largest(v >= HEAVY))
+            top.append(round(float(v.max()), 1))
         else:
             ok = mask & np.isfinite(g)
             n = int(ok.sum())
@@ -115,6 +132,8 @@ def timeline(kind, product, ref, offsets, frames, mask, n_obs, log_dir=None, lat
             before, prev = prev, (g, ok)
     row = {"kind": kind, "product": product, "ref": int(ref), "v": TAG, "t": [int(o) for o in offsets],
            "n_obs": int(n_obs), "area": area, "chg": chg}
+    if kind == "rain":
+        row.update(big=big, max=top)
     if latlon is not None:
         row.update(blk=blk, blk_at=blk_at, spk=spk)
     _append("timeline", row, ref, log_dir)

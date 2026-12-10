@@ -19,7 +19,7 @@ args = sys.argv[1:]
 opt = lambda name, default: args[args.index(name) + 1] if name in args else default
 log_dir = opt("--dir", os.environ.get("VERIFY_LOG_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_log")))
 hours = float(opt("--hours", 24))
-since, until, span = (time.time() - hours * 3600) * 1000 if "--all" not in args else 0, float("inf"), f"last {hours:.0f} h"
+since, until, span = (time.time() - hours * 3600) * 1000 if "--all" not in args else 0, float("inf"), f"last {hours:.0f} h" if "--all" not in args else "all days"
 if "--day" in args:
     since = datetime.strptime(opt("--day", ""), "%Y%m%d").replace(tzinfo=timezone.utc).timestamp() * 1000
     until, span = since + 86400_000, opt("--day", "") + " UTC"

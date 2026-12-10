@@ -91,6 +91,33 @@ for (kind, product), rs in sorted(runs.items()):
     def isolated(t, c):
         nb = [measured[t + d] for d in (-600_000, -300_000, 300_000, 600_000) if t + d in measured]
         return kind != "rain" or not nb or c > 1.5 * median(nb)  # sun: the sunset switch is a stretch, keep it
+    # rain, server-v2.54: heavy rain that only the forecast shows - its largest area >= 2.5 mm/h against the largest one
+    # really on the map at that time, and values no rain reaches (a broken radar pixel)
+    if kind == "rain" and any("big" in r for r in rs):
+        real, fcbig, wild = {}, defaultdict(list), []
+        for r in rs:
+            for i, (b, v) in enumerate(zip(r.get("big") or [], r.get("max") or [])):
+                valid = r["ref"] + r["t"][i] * 60_000
+                if i < r["n_obs"]:
+                    real[valid] = b
+                elif r["t"][i] in (30, 60, 90, 120):
+                    fcbig[r["t"][i]].append((valid, b))
+                if v > 150:
+                    wild.append((v, valid, i < r["n_obs"]))
+        cells, fake = [], False
+        for lead in sorted(fcbig):
+            pairs = [(b, real[t]) for t, b in fcbig[lead] if t in real]
+            if len(pairs) >= 5:
+                f, o = sum(b for b, _ in pairs) / len(pairs), sum(o for _, o in pairs) / len(pairs)
+                cells.append(f"+{lead}: {f:.0f}/{o:.0f}")
+                fake |= o >= 20 and f > 2.0 * o
+        if cells:
+            print("  größte Starkregen-Fläche (>= 2.5 mm/h, Zellen), Vorhersage/echt: " + " | ".join(cells)
+                  + ("   <-- !! ERFUNDENE STARKREGEN-KERNE" if fake else ""))
+        if wild:
+            v, t, obs = max(wild)
+            print(f"  !! UNMÖGLICHE REGENWERTE (> 150 mm/h): {len(wild)} Bilder, größter {v:.0f} mm/h "
+                  f"({'gemessen' if obs else 'Vorhersage'}, {hm(t)})")
     high = [(c, t) for t, c in measured.items() if c > limit]
     odd = sorted(((c, t) for c, t in high if isolated(t, c)), reverse=True)
     if odd:
