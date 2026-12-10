@@ -116,7 +116,7 @@ try:  # pySTEPS builds on Linux (Docker image); without it the simple nowcast is
 except ImportError:
     HAVE_PYSTEPS = False
 
-VERSION = "server-v2.56"
+VERSION = "server-v2.57"
 # Edition: "de" = first public version (Germany: DWD radar + DWD nowcast, rain alerts, weather model, sunshine from DWD
 # satellite data (sunny_de.py); no Europe/USA radar, no EUMETSAT clouds - their loops are not started); "full" = everything;
 # "eu" = the Europe test instance next to the Germany one (deploy/docker-compose.yml "api-eu", behind /eu/ on the same
@@ -557,6 +557,12 @@ def sprog_nowcast(seq, mot, steps, down, thr=0.1, probmatch="cdf", levels=6, ar_
     if motion_out is not None:  # coarse pixels per 5 min, for advect_blend
         motion_out["velocity"], motion_out["down"] = velocity, down
     s = [_coarse(g, down) for g in seq]
+    # no data is not dry (server-v2.57): a radar that returned after a drop-out had no rain in the older images, S-PROG
+    # took its rain for noise and let it die (x0.25 / x0.42 at +15 / +60 in a test, x0.99 / x1.19 with the gaps
+    # filled); next to a radar that vanished the rain decayed too fast. Gaps take the nearest other image's value;
+    # where the newest image has no data the forecast still shows none (below).
+    for k, src in ((2, 1), (2, 0), (1, 2), (0, 1)) if len(s) == 3 else ():
+        s[k] = np.where(s[k] < 0, s[src], s[k])
     with SPROG_LOCK, contextlib.redirect_stdout(io.StringIO()):  # one region at a time; pySTEPS prints long tables
         fc = ps_nowcasts.get_method("sprog")(dbz([np.where(g < 0, 0, g) for g in s]), velocity, steps,
                                              precip_thr=10 * math.log10(thr),  # threshold in dB

@@ -36,10 +36,10 @@ carries it to the full-resolution grid (factor + addition per 4 km pixel, upsamp
 (tiles, data tiles, point series, alerts, gauges) reads that one served forecast. The un-blended forecast stays scored
 as the shadow "own0" (fcverify.RegionVerify).
 """
-import bz2
 import json
 import math
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -50,7 +50,8 @@ import numpy as np
 
 S3 = "https://openmeteo.s3.amazonaws.com"
 UA = {"User-Agent": "Mozilla/5.0"}  # anonymous, neutral: never anything that identifies us
-DWD_GRID = "https://opendata.dwd.de/weather/nwp/icon-d2/grib/{h:02d}/{v}/icon-d2_germany_icosahedral_time-invariant_{d}{h:02d}_000_0_{v}.grib2.bz2"
+# cell centres of ICON-D2's grid (the RUC runs on the same one); the old /weather/nwp/icon-d2/grib/ is gone (10.12.2026)
+DWD_GRID = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2-ruc/p/{v}/r/"
 HRRR_WKT = ('PROJCRS["LCC",BASEGEOGCRS["GCS_Sphere",DATUM["D_Sphere",ELLIPSOID["Sphere",6371229.0,0.0]]],'
             'CONVERSION["LCC",METHOD["Lambert Conic Conformal (2SP)"],PARAMETER["Latitude of 1st standard parallel",38.5],'
             'PARAMETER["Latitude of 2nd standard parallel",38.5],PARAMETER["Latitude of false origin",0.0],'
@@ -103,16 +104,16 @@ def model_points(grid):
         if not os.path.exists(path):
             import eccodes
             out = {}
-            day = datetime.now(timezone.utc)
             for v in ("clat", "clon"):
-                for back in range(8):  # the newest 3-hourly run directory that has the file
-                    t = datetime.fromtimestamp(day.timestamp() - back * 3 * 3600, timezone.utc)
-                    h = t.hour // 3 * 3
+                url, data = DWD_GRID.format(v=v.upper()), None
+                for run in sorted(set(re.findall(r'href="(\d{4}-[^"/]+)/"', _get(url).decode())))[::-1][:4]:
                     try:
-                        data = bz2.decompress(_get(DWD_GRID.format(h=h, v=v, d=t.strftime("%Y%m%d"))))
+                        data = _get(f"{url}{run}/s/PT000H00M.grib2")
                         break
                     except Exception:
                         continue
+                if data is None:
+                    raise OSError(f"no {v} file of the ICON-D2 grid at {url}")
                 hd = eccodes.codes_new_from_message(data)
                 out[v] = eccodes.codes_get_values(hd).astype(np.float32)
                 eccodes.codes_release(hd)
@@ -415,7 +416,13 @@ def prepare(runs, ref, last, opts=DEFAULT, km_per_px=4.0):
     a0 = np.where(cov, last, 0).astype(np.float32)
     parts, diag = [], {}
     for rf, mp in runs:
-        if rf is None or ref - rf.init > MAX_AGE_MS or rf.avail > ref:
+        if rf is None or ref - rf.init > MAX_AGE_MS:
+            continue
+        # offline only: a run published after the radar time would be unfair there. Live (opts "live", NwpLive.shadow)
+        # a run we hold is available - the radar image is 6-25 min old, so every new model run was refused for a run
+        # or two while the old one had already been replaced: the blend went off and on again about once an hour
+        # (server-v2.57; AROME-only areas - Iberia, Ireland: 35 % of the +120 rain jumped)
+        if rf.avail > ref and not opts.get("live"):
             continue
         m0 = rf.at(ref)
         if m0 is None:
@@ -455,6 +462,8 @@ def prepare(runs, ref, last, opts=DEFAULT, km_per_px=4.0):
             num += wgt * m
             den += wgt
         out = np.where(den > 0, num / np.maximum(den, 1e-6), 0).astype(np.float32)
+        # every run that covers the pixel ends before t (a stalled source): no model there, not "dry" (blend_step)
+        out[(den <= 0) & (E > 0)] = np.nan
         if t == ref:
             memo[t] = out
         return out
@@ -501,10 +510,14 @@ def blend_step(g, lead, t, model_at, E, opts=DEFAULT):
     cov = g >= 0
     f = np.where(cov, g, 0)
     m = model_at(t)
+    gone = ~np.isfinite(m)
+    if gone.any():  # no model run reaches t there: the plain forecast
+        m, E = np.where(gone, 0, m).astype(np.float32), np.where(gone, 0, E).astype(np.float32)
     if a > 0:
         k = opts["trend"] / opts.get("km", 4.0)
         blur = lambda x: cv2.GaussianBlur(x, (0, 0), k)
-        ratio = np.clip((blur(m) + 0.2) / (blur(model_at(t - int(round(lead * 60_000)))) + 0.2), 1 / 3, 3)
+        m0 = np.nan_to_num(model_at(t - int(round(lead * 60_000))))
+        ratio = np.clip((blur(m) + 0.2) / (blur(m0) + 0.2), 1 / 3, 3)
         f = f * ratio ** (a * E)
     b = f
     if w > 0:
@@ -631,7 +644,7 @@ class NwpLive:
         if not runs or np.shape(last_small) != self.shape:
             return None
         last = np.asarray(last_small, np.float32)
-        model_at, E, diag = prepare(runs, ref, last, self.opts, self.km)
+        model_at, E, diag = prepare(runs, ref, last, dict(self.opts, live=True), self.km)
         self.diag = diag
         if model_at is None:
             return None
